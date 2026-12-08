@@ -1,5 +1,6 @@
 import asyncio
 import os
+from pathlib import Path
 
 import psycopg
 import pygrametl
@@ -25,12 +26,13 @@ from helpers.params import get_int
 
 load_dotenv()
 
+BASE = Path(__file__).resolve().parent.parent
 BULKSIZE = get_int("ETL_BULKSIZE", 250000)
 FETCHSIZE = get_int("ETL_FETCHSIZE", 5000)
 
 
 def get_prefetch():
-    """Read the number of prefetched batches per asynchronous SQL source."""
+    """Read the number of prefetched batches per asynchronous source."""
     raw = os.getenv("PREFETCH", "2")
     try:
         value = int(raw)
@@ -42,30 +44,23 @@ def get_prefetch():
 
 
 async def create_etl(prefetch=None):
-    """Construct the ETL pipeline, optionally prefetching SQL result batches.
+    """Construct the ETL pipeline, optionally prefetching CSV batches.
 
-    prefetch=0 preserves the original async source behaviour. If omitted,
-    the PREFETCH environment variable is used (default: 0).
+    If prefetch is omitted, the PREFETCH environment variable is used
+    (default: 2).
     """
     if prefetch is None:
         prefetch = get_prefetch()
     if not isinstance(prefetch, int) or prefetch < 0:
         raise ValueError("prefetch must be a non-negative integer")
 
+    # AsyncCSVSource needs a positive prefetch depth.
+    prefetch = max(prefetch, 1)
+
     username = os.getenv("USERNAME")
-    source_database = os.getenv("SOURCE_DATABASE")
     dw_database = os.getenv("DW_DATABASE")
-    source_host = os.getenv("SOURCE_HOST", "localhost")
-    source_port_value = os.getenv("SOURCE_PORT", "5432")
     dw_host = os.getenv("DW_HOST", "localhost")
     dw_port_value = os.getenv("DW_PORT", "5432")
-
-    try:
-        source_port = int(source_port_value)
-    except ValueError as error:
-        raise ValueError(
-            f"SOURCE_PORT must be an integer, got {source_port_value!r}"
-        ) from error
 
     try:
         dw_port = int(dw_port_value)
@@ -95,20 +90,6 @@ async def create_etl(prefetch=None):
     connection = ConnectionWrapper(pgconn)
     connection.setasdefault()
     connection.execute("SET search_path TO pygrametlexa")
-
-    # Asynchronous connections to the source database.
-    sourceconn1 = await psycopg.AsyncConnection.connect(
-        host=source_host,
-        port=source_port,
-        dbname=source_database,
-        user=username,
-    )
-    sourceconn2 = await psycopg.AsyncConnection.connect(
-        host=source_host,
-        port=source_port,
-        dbname=source_database,
-        user=username,
-    )
 
     pagedim = SlowlyChangingDimension(
         name="page",
@@ -161,16 +142,16 @@ async def create_etl(prefetch=None):
 
     # A positive prefetch depth buffers that many batches per source.
     downloadlog = AsyncCSVSource(
-        "DownloadLog.csv",
+        BASE / "DownloadLog.csv",
         delimiter="\t",
-        fetchsize=1000,
-        prefetch=2,
+        fetchsize=FETCHSIZE,
+        prefetch=prefetch,
     )
     testresults = AsyncCSVSource(
-        "TestResults.csv",
+        BASE / "TestResults.csv",
         delimiter="\t",
-        fetchsize=1000,
-        prefetch=2,
+        fetchsize=FETCHSIZE,
+        prefetch=prefetch,
     )
 
     inputdata = AsyncMergeJoiningSource(
@@ -182,8 +163,6 @@ async def create_etl(prefetch=None):
 
     return (
         connection,
-        sourceconn1,
-        sourceconn2,
         inputdata,
         pagedim,
         datedim,
@@ -194,8 +173,6 @@ async def create_etl(prefetch=None):
 
 async def run_etl(
     connection,
-    sourceconn1,
-    sourceconn2,
     inputdata,
     pagedim,
     datedim,
@@ -217,8 +194,6 @@ async def run_etl(
 
         connection.commit()
     finally:
-        await sourceconn1.close()
-        await sourceconn2.close()
         connection.close()
 
 

@@ -93,4 +93,10 @@ MODES = [
         CPYTHON,
         ["-m", "shared.cpygrametl1_async_csv"],
     ),
+    Mode(
+        "cpygrametl1_async_db",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "shared.cpygrametl1_async_db"],
+    ),
 ]
