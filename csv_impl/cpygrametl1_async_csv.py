@@ -141,18 +141,13 @@ async def create_etl(prefetch=None):
     )
 
     # A positive prefetch depth buffers that many batches per source.
-    downloadlog = AsyncCSVSource(
-        BASE / "DownloadLog.csv",
-        delimiter="\t",
-        fetchsize=FETCHSIZE,
-        prefetch=prefetch,
-    )
-    testresults = AsyncCSVSource(
-        BASE / "TestResults.csv",
-        delimiter="\t",
-        fetchsize=FETCHSIZE,
-        prefetch=prefetch,
-    )
+    prefetch = get_prefetch()
+    downloadlog = AsyncCSVSource(open(BASE / "DownloadLog.csv", 'r', 16384),
+                        delimiter='\t', fetchsize=FETCHSIZE, prefetch=prefetch)
+
+    testresults = AsyncCSVSource(open(BASE / "TestResults.csv", 'r', 16384),
+                        delimiter='\t', fetchsize=FETCHSIZE, prefetch=prefetch)
+
 
     inputdata = AsyncMergeJoiningSource(
         downloadlog,

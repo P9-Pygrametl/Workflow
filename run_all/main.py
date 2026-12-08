@@ -294,6 +294,11 @@ def main() -> int:
 
     print(f"\nResults written to: {RESULTS_DB.resolve()}")
     print(f"Status: {'FAILED' if failed else 'OK'}")
+
+    # Clean up the generated CSV files
+    for f in ROOT.glob("*.csv"):
+        f.unlink()
+
     return 1 if failed else 0
 
 

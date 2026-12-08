@@ -25,6 +25,7 @@ import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from datagenerator.datagenerator import write_csv_files
 from datagenerator.datagenerator_db import generate
 from run_all.config import (
     DW_CONFIG,
@@ -154,6 +155,12 @@ class TrialStore:
 def reset_warehouse():
     with psycopg.connect(**DW_CONFIG) as connection:
         connection.execute(SCHEMA_FILE.read_text())
+
+
+def cleanup_csv_files():
+    """Remove the generated CSV source files."""
+    for f in ROOT.glob("*.csv"):
+        f.unlink()
 
 
 def expected_fact_rows():
@@ -604,6 +611,7 @@ def main():
     if not args.skip_generate:
         print(f"Generating source data for pages={args.pages}...")
         generate(args.pages)
+        write_csv_files(ROOT, page_count=args.pages)
 
     expected_facts = expected_fact_rows()
     print(f"Expected fact rows: {expected_facts}")
@@ -632,6 +640,8 @@ def main():
                     else:
                         print(f"  INVALID {trial.error or ''}")
         print(f"\nTrial log: {args.db.resolve()}")
+        if not args.skip_generate:
+            cleanup_csv_files()
         return 0
 
     with TrialStore(args.db) as store:
@@ -659,6 +669,8 @@ def main():
 
     print(f"\nTrial log: {args.db.resolve()}")
     print(f"Tuned profile: {args.output.resolve()}")
+    if not args.skip_generate:
+        cleanup_csv_files()
     return 0
 
 

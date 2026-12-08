@@ -1,20 +1,23 @@
-"""Async CSV extraction and merge joining with pygrametl multiprocessing warehouse.
-
-Uses AsyncCSVSource's built-in prefetching and the ORIGINAL
-SlowlyChangingDimension, not PostgreSQLOptimizedSCD.
-"""
-
-import asyncio
 import os
-from pathlib import Path
 
+from dotenv import load_dotenv
 import psycopg
 import pygrametl
-from dotenv import load_dotenv
+from pathlib import Path
+
+load_dotenv()
 
 from pygrametl import ConnectionWrapper
-from pygrametl.datasources import AsyncCSVSource, AsyncMergeJoiningSource
-from pygrametl.parallel import getsharedsequencefactory, shareconnectionwrapper
+from pygrametl.datasources import (
+    MergeJoiningSource,
+    ProcessSource,
+    CSVSource,
+    TransformingSource,
+)
+from pygrametl.parallel import (
+    getsharedsequencefactory,
+    shareconnectionwrapper,
+)
 from pygrametl.tables import (
     BulkFactTable,
     CachedDimension,
@@ -24,10 +27,13 @@ from pygrametl.tables import (
     SlowlyChangingDimension,
 )
 
-from helpers.helpers import datehandling, extractdomaininfo, extractserverinfo
+from helpers.helpers import (
+    convertsize,
+    datehandling,
+    extractdomaininfo,
+    extractserverinfo,
+)
 from helpers.params import get_int
-
-load_dotenv()
 
 BASE = Path(__file__).resolve().parent.parent
 BATCHSIZE = get_int("ETL_BATCHSIZE", 500)
@@ -36,26 +42,24 @@ BULKSIZE = get_int("ETL_BULKSIZE", 250000)
 FETCHSIZE = get_int("ETL_FETCHSIZE", 5000)
 
 
-def get_prefetch():
-    """Number of prefetched CSV batches per source (default: 2)."""
-    raw = os.getenv("PREFETCH", "2")
-    try:
-        prefetch = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"PREFETCH must be an integer, got {raw!r}") from exc
-    if prefetch < 0:
-        raise ValueError("PREFETCH must be non-negative")
-
-    # AsyncCSVSource needs a positive prefetch depth.
-    return max(prefetch, 1)
-
-
 def create_etl():
-    """Set up worker processes before creating the asyncio event loop."""
     username = os.getenv("USERNAME")
+    source_database = os.getenv("SOURCE_DATABASE")
     dw_database = os.getenv("DW_DATABASE")
+    source_host = os.getenv("SOURCE_HOST", "localhost")
+    source_port_value = os.getenv("SOURCE_PORT", "5432")
     dw_host = os.getenv("DW_HOST", "localhost")
-    dw_port = int(os.getenv("DW_PORT", "5432"))
+    dw_port_value = os.getenv("DW_PORT", "5432")
+
+    try:
+        source_port = int(source_port_value)
+    except ValueError:
+        raise ValueError(f"SOURCE_PORT must be an integer, got {source_port_value!r}")
+
+    try:
+        dw_port = int(dw_port_value)
+    except ValueError:
+        raise ValueError(f"DW_PORT must be an integer, got {dw_port_value!r}")
 
     pgconn = psycopg.connect(
         host=dw_host,
@@ -69,26 +73,32 @@ def create_etl():
             f"COPY {name}({', '.join(atts)}) FROM STDIN "
             f"WITH (FORMAT text, DELIMITER '{fieldsep}', NULL '{nullval}')"
         )
-        with open(filename, "rb") as file, pgconn.cursor().copy(sql) as copy:
-            for chunk in iter(lambda: file.read(1 << 20), b""):
+        with open(filename, "rb") as f, pgconn.cursor().copy(sql) as copy:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
                 copy.write(chunk)
 
     shrdconn = shareconnectionwrapper(
         ConnectionWrapper(pgconn), 10, (pgcopybulkloader,)
     )
-    shrdconn.execute("SET search_path TO pygrametlexa")
-
+    shrdconn.execute("set search_path to pygrametlexa")
+    # Sequence factory is created local to this call run to ensure thread-safety
     idfactory = getsharedsequencefactory(0)
 
-    def page_dimensions():
-        for _ in range(2):
+    def getpagediminstances():
+        for i in range(2):
             yield DecoupledDimension(
                 SlowlyChangingDimension(
                     name="page",
                     key="pageid",
                     attributes=[
-                        "url", "size", "domain", "topleveldomain",
-                        "serverversion", "server", "validfrom", "validto",
+                        "url",
+                        "size",
+                        "domain",
+                        "topleveldomain",
+                        "serverversion",
+                        "server",
+                        "validfrom",
+                        "validto",
                         "version",
                     ],
                     lookupatts=["url"],
@@ -105,7 +115,7 @@ def create_etl():
                 queuesize=QUEUESIZE,
             )
 
-    pagedim = DimensionPartitioner(list(page_dimensions()))
+    pagedim = DimensionPartitioner([pd for pd in getpagediminstances()])
 
     testdim = CachedDimension(
         name="test",
@@ -142,34 +152,43 @@ def create_etl():
         returnvalues=False,
     )
 
-    return shrdconn, pagedim, datedim, testdim, facttbl
+    downloadlog = CSVSource(open(BASE / "DownloadLog.csv", 'r', 16384),
+                        delimiter='\t')
+
+    testresults = CSVSource(open(BASE / "TestResults.csv", 'r', 16384),
+                        delimiter='\t')
+
+    joineddata = MergeJoiningSource(downloadlog, "localfile", testresults, "localfile")
+
+    transformeddata = TransformingSource(
+        joineddata, extractdomaininfo, extractserverinfo, convertsize
+    )
+
+    # ProcessSource will also spawn worker threads.
+    inputdata = ProcessSource(transformeddata, batchsize=BATCHSIZE, queuesize=QUEUESIZE)
+
+    return (
+        shrdconn,
+        inputdata,
+        pagedim,
+        datedim,
+        testdim,
+        facttbl,
+    )
 
 
-async def run_etl(shrdconn, pagedim, datedim, testdim, facttbl):
+def run_etl(
+    shrdconn,
+    inputdata,
+    pagedim,
+    datedim,
+    testdim,
+    facttbl,
+    get_int=pygrametl.getint,
+):
     try:
-        prefetch = get_prefetch()
-        downloadlog = AsyncCSVSource(
-            BASE / "DownloadLog.csv",
-            delimiter="\t",
-            fetchsize=FETCHSIZE,
-            prefetch=prefetch,
-        )
-
-        testresults = AsyncCSVSource(
-            BASE / "TestResults.csv",
-            delimiter="\t",
-            fetchsize=FETCHSIZE,
-            prefetch=prefetch,
-        )
-
-        joined = AsyncMergeJoiningSource(
-            downloadlog, "localfile", testresults, "localfile"
-        )
-
-        async for row in joined:
-            extractdomaininfo(row)
-            extractserverinfo(row)
-            row["size"] = pygrametl.getint(row["size"])
+        for row in inputdata:
+            row["size"] = get_int(row["size"])
 
             fact = {"errors": row["errors"]}
             fact["pageid"] = pagedim.scdensure(row)
@@ -177,23 +196,20 @@ async def run_etl(shrdconn, pagedim, datedim, testdim, facttbl):
             fact["testid"] = testdim.lookup(row, {"testname": "test"})
             facttbl.insert(fact)
 
-        # Ask pygrametl to flush registered table buffers and commit.
         shrdconn.commit()
-
-        # These are Decoupled workers, not database connections: they expose
-        # shutdowndecoupled(), not close(). Finish the downstream consumer
-        # before the page-dimension workers whose FutureResults it consumes.
-        facttbl.shutdowndecoupled()
-        for dimension in pagedim.parts:
-            dimension.shutdowndecoupled()
-
     finally:
+        # Stop the decoupled workers before closing the connections.
+        for part in pagedim.parts:
+            part.shutdowndecoupled()
+        facttbl.shutdowndecoupled()
+
+        # Close all data sources and connections
         shrdconn.close()
 
 
 def main():
     etl = create_etl()
-    asyncio.run(run_etl(*etl))
+    run_etl(*etl)
 
 
 if __name__ == "__main__":
