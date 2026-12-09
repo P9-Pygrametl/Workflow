@@ -112,9 +112,21 @@ MODES = [
         ["-m", "csv_impl.cpygrametl1_csv"],
     ),
     Mode(
+        "cpygrametl1_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl1_csv"],
+    ),
+    Mode(
         "cpygrametl2_csv",
         "cpython-3.15",
         CPYTHON,
+        ["-m", "csv_impl.cpygrametl2_csv"],
+    ),
+    Mode(
+        "cpygrametl2_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
         ["-m", "csv_impl.cpygrametl2_csv"],
     ),
     Mode(
@@ -148,9 +160,21 @@ MODES = [
         ["-m", "csv_impl.cpygrametl1_async_csv"],
     ),
     Mode(
+        "cpygrametl1_async_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl1_async_csv"],
+    ),
+    Mode(
         "cpygrametl2_async_csv",
         "cpython-3.15",
         CPYTHON,
+        ["-m", "csv_impl.cpygrametl2_async_csv"],
+    ),
+    Mode(
+        "cpygrametl2_async_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
         ["-m", "csv_impl.cpygrametl2_async_csv"],
     ),
     Mode(
