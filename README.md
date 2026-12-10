@@ -49,9 +49,9 @@ uv pip install --python .venv-t/bin/python -r requirements.txt
 ```
 
 ### Adding Jython support
-`jython/pygrametl1.py` and `jython/pygrametl2.py` are the original pygrametl
-examples running under Jython, and `run_all` benchmarks them alongside the
-CPython modes.
+`jython/pygrametl1.py` and `jython/pygrametl2.py` are adaptations of the
+original pygrametl Jython workflows, using PostgreSQL sources and writes to a PostgreSQL warehouse over JDBC. 
+`run_all` benchmarks them alongside the CPython modes.
 
 Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
 Python 2.7. On Arch Linux:

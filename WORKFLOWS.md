@@ -9,6 +9,20 @@ All implementations share the same data flow: read `downloadlog` and
 `testresults`, merge-join and transform them, update the page/date/test
 dimensions, and bulk-load the facts.
 
+| File | Name used in the paper |
+|------|------------------------|
+| [`shared/cpygrametl1_db.py`](shared/cpygrametl1_db.py) | sequential; sequential free-threading |
+| [`shared/cpygrametl1_async_db.py`](shared/cpygrametl1_async_db.py) | sequential async; sequential free-threading async |
+| [`shared/cpygrametl2_db.py`](shared/cpygrametl2_db.py) | multiprocessing; free-threading |
+| [`shared/cpygrametl2_async_db.py`](shared/cpygrametl2_async_db.py) | multiprocessing async; free-threading async |
+| [`pipelined/pipelined_sequential.py`](pipelined/pipelined_sequential.py) | pipeline sequential |
+| [`pipelined/pipelined_parallel.py`](pipelined/pipelined_parallel.py) | pipeline multiprocessing; pipeline free-threading |
+| [`jython/pygrametl1.py`](jython/pygrametl1.py) | jython sequential |
+| [`jython/pygrametl2.py`](jython/pygrametl2.py) | jython multiprocessing |
+
+Where a file has two names, the first is the CPython 3.15 (GIL) run and the
+second is the CPython 3.15t (free-threading) run.
+
 ## Shared implementations
 
 ### cpygrametl1_db
@@ -72,7 +86,7 @@ parallel table layout) against the CPython runs.
 
 [`jython/jython_dw.py`](jython/jython_dw.py#L54) supports both Jython workflows by
 opening JDBC connections, loading `.env`, and holding the shared source queries.
-Setup and commands are in the [README](README.md#legacy-jython-pipeline).
+Setup and commands are in [Adding Jython support](README.md#adding-jython-support).
 
 ## Unified benchmark runner
 
