@@ -30,9 +30,8 @@ SOURCE_CONFIG = {
 }
 
 TOXIPROXY_API = os.getenv("TOXIPROXY_API")
-TOXIPROXY_SOURCE_PROXY = (
-    os.getenv("TOXIPROXY_SOURCE_PROXY")
-    or os.getenv("TOXIPROXY_PROXY", "source-postgres")
+TOXIPROXY_SOURCE_PROXY = os.getenv("TOXIPROXY_SOURCE_PROXY") or os.getenv(
+    "TOXIPROXY_PROXY", "source-postgres"
 )
 TOXIPROXY_WAREHOUSE_PROXY = os.getenv(
     "TOXIPROXY_WAREHOUSE_PROXY",
@@ -88,9 +87,7 @@ class Mode:
         interpreter = list(self.interpreter)
 
         if self.heap is not None:
-            interpreter = [
-                arg for arg in interpreter if not arg.startswith("-J-Xmx")
-            ]
+            interpreter = [arg for arg in interpreter if not arg.startswith("-J-Xmx")]
             interpreter.insert(1, f"-J-Xmx{self.heap}")
 
         return interpreter + self.args
@@ -153,6 +150,24 @@ MODES = [
         "cpython-3.15t",
         CPYTHON_NOGIL,
         ["-m", "shared.cpygrametl2_async_db"],
+    ),
+    Mode(
+        "seq_bulk",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "shared.seq_bulk"],
+    ),
+    Mode(
+        "parallel_bulk",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "shared.parallel_bulk"],
+    ),
+    Mode(
+        "parallel_bulk",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "shared.parallel_bulk"],
     ),
     Mode(
         "pipeline sequential",
