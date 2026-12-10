@@ -146,6 +146,12 @@ class ResultsStore:
 def parse_args():
     parser = argparse.ArgumentParser(description="Export benchmark runs to CSV.")
     parser.add_argument(
+        "--db",
+        type=Path,
+        default=RESULTS_DB,
+        help=f"Results database (default: {RESULTS_DB}).",
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -160,7 +166,7 @@ def main():
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    with ResultsStore() as store:
+    with ResultsStore(args.db) as store:
         store.export_csv(output)
 
     print(f"Results exported to: {output}")

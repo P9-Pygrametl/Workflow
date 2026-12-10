@@ -120,6 +120,20 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Ignore the tuned profile and use implementation defaults.",
     )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=RESULTS_DB,
+        help=f"Results database (default: {RESULTS_DB}).",
+    )
+    parser.add_argument(
+        "--oracle-once",
+        action="store_true",
+        help=(
+            "Run the oracle once per page size for validation and skip it "
+            "in the measured repeats."
+        ),
+    )
     args = parser.parse_args()
 
     invalid = [size for size in args.page_sizes if size < 1]
@@ -127,6 +141,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(f"page sizes must be positive integers, got {invalid!r}")
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
+    if args.oracle_once and args.no_deep_validate:
+        parser.error("--oracle-once requires deep validation")
 
     args.latency_requested = args.latencies is not None
     if args.latencies is None:
@@ -165,6 +181,7 @@ def run_mode(
     source_rtt_ms: int | None = None,
     warehouse_rtt_ms: int | None = None,
     latency_env: dict[str, str] | None = None,
+    save: bool = True,
 ) -> RunResult:
     """Reset the warehouse, run one implementation, validate, and save."""
     with psycopg.connect(**DW_CONFIG) as connection:
@@ -206,7 +223,8 @@ def run_mode(
         params=json.dumps(dict(mode.params), sort_keys=True) if mode.params else None,
         profile=mode.profile,
     )
-    store.save(result)
+    if save:
+        store.save(result)
 
     print_outcome(result, errors)
     return result
@@ -292,10 +310,34 @@ def run_page_size(
     profile_source: str,
     latencies: list[tuple[int, int]],
     latency_requested: bool,
+    oracle_once: bool = False,
 ) -> list[RunResult]:
     """Generate data for one page size and run every mode against it."""
     print(f"\n=== Workload size: {pages} pages ===")
     generate(pages)
+
+    oracle_reference = None
+    if oracle_once:
+        oracle_mode = next((mode for mode in MODES if mode.oracle), None)
+        if oracle_mode is None:
+            raise RuntimeError("--oracle-once requires a mode marked as oracle")
+        oracle_mode = apply_profile(oracle_mode, profile, profile_source)
+        print(f"\n--- oracle reference {oracle_mode.label} for {pages} pages ---")
+        oracle_reference = run_mode(
+            store,
+            oracle_mode,
+            get_versions(oracle_mode.interpreter),
+            pages,
+            0,
+            deep_validate,
+            save=False,
+        )
+        if (
+            not oracle_reference.valid
+            or oracle_reference.warehouse_signature is None
+        ):
+            print("Oracle reference validation failed.")
+            return [oracle_reference]
 
     results = []
 
@@ -310,10 +352,12 @@ def run_page_size(
             latency_env = None
 
         pair_results = []
-        oracle = None
+        oracle = oracle_reference if oracle_once else None
         for run_number in range(1, repeats + 1):
             random.shuffle(MODES)
             for mode in MODES:
+                if oracle_once and mode.oracle:
+                    continue
                 mode = apply_profile(mode, profile, profile_source)
                 print(f"\n--- {mode.label} run {run_number}/{repeats} ---")
                 if mode.profile != "default":
@@ -375,7 +419,7 @@ def main() -> int:
 
     all_results = []
     try:
-        with ResultsStore() as store:
+        with ResultsStore(args.db) as store:
             for pages in args.page_sizes:
                 all_results += run_page_size(
                     store,
@@ -386,6 +430,7 @@ def main() -> int:
                     args.tuned.name,
                     args.latencies,
                     args.latency_requested,
+                    args.oracle_once,
                 )
     finally:
         if args.latency_requested:
@@ -393,7 +438,7 @@ def main() -> int:
 
     failed = any(not r.succeeded or not r.valid for r in all_results)
 
-    print(f"\nResults written to: {RESULTS_DB.resolve()}")
+    print(f"\nResults written to: {args.db.resolve()}")
     print(f"Status: {'FAILED' if failed else 'OK'}")
     return 1 if failed else 0
 

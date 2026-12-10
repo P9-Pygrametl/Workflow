@@ -59,6 +59,8 @@ MODE_KNOBS = {
         "bulksize",
         "fetchsize",
     ),
+    "seq_bulk": ("bulksize", "fetchsize"),
+    "parallel_bulk": ("batchsize", "queuesize", "bulksize", "fetchsize"),
     "jython1": ("bulksize", "fetchsize", "heap"),
     "jython2": ("batchsize", "queuesize", "bulksize", "fetchsize", "heap"),
 }
