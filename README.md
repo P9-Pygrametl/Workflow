@@ -48,6 +48,46 @@ uv pip install --python .venv-t/bin/python -e ../pygrametl #/path/to/pygrametl
 uv pip install --python .venv-t/bin/python -r requirements.txt
 ```
 
+### Adding Jython support
+`jython/pygrametl1.py` and `jython/pygrametl2.py` are adaptations of the
+original pygrametl Jython workflows, using PostgreSQL sources and writes to a PostgreSQL warehouse over JDBC. 
+`run_all` benchmarks them alongside the CPython modes.
+
+Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
+Python 2.7. On Arch Linux:
+
+```bash
+sudo pacman -S jdk8-openjdk jython
+sudo archlinux-java set java-8-openjdk
+yay -S postgresql-jdbc
+
+/opt/jython/bin/pip-jython install --user "pygrametl==2.6"
+```
+
+The Arch package does not put Jython on `PATH`. Find where Jython and the JDBC
+driver were installed with:
+
+```bash
+# Jython executable
+pacman -Ql jython | grep '/bin/jython$'      # /opt/jython/bin/jython
+
+
+# PostgreSQL JDBC driver
+pacman -Ql postgresql-jdbc | grep '\.jar$'   # /usr/share/java/postgresql-jdbc/postgresql.jar
+```
+
+If your paths differ, override
+them with environment variables (export them or add them to `.env`):
+
+```bash
+JYTHON=/opt/jython/bin/jython
+JYTHON_JDBC_JAR=/usr/share/java/postgresql-jdbc/postgresql.jar
+JYTHON_HEAP=4g   # optional, defaults to 4g
+```
+
+[`run_all/config.py`](run_all/config.py#L36) reads these variables, so no code
+changes are needed. 
+
 ### Running it 
 
 ```bash
@@ -142,77 +182,3 @@ docker compose down -v     # also delete the source and warehouse volumes
 
 The generated source and warehouse data live in the `source_pgdata` and
 `dw_pgdata` volumes and survive a plain `down`.
-
-# Legacy Jython pipeline
-
-`pygrametl1.py` and `pygrametl2.py` are the original pygrametl examples running
-under Jython. They are kept for comparison against the Docker-based benchmark
-in the [README](../README.md).
-
-Both scripts read from the Docker PostgreSQL source database and write to the
-Docker warehouse. Connections come from `.env`: `SOURCE_HOST`, `SOURCE_PORT`,
-`SOURCE_DATABASE`, `DW_HOST`, `DW_PORT`, `DW_DATABASE`, and `USERNAME`. No
-native PostgreSQL instance is required.
-
-## Requirements
-
-Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
-Python 2.7. On Arch Linux:
-
-```bash
-sudo pacman -S jdk8-openjdk jython
-sudo archlinux-java set java-8-openjdk
-yay -S postgresql-jdbc
-
-/opt/jython/bin/pip-jython install --user "pygrametl==2.6"
-```
-
-The Arch package does not put Jython on `PATH`, so use
-`/opt/jython/bin/jython` explicitly. The PostgreSQL JDBC driver must be on the
-JVM classpath with `-J-cp`.
-
-## Run
-
-Run these commands from the repository root. Start both databases and load the
-source data:
-
-```bash
-docker compose up -d source-db dw-db
-
-.venv/bin/python -m datagenerator.datagenerator_db --pages 100
-```
-
-Use `--pages 1` for a quick smoke test. With `--pages 100`, the source database
-contains 900,000 download rows and 4,500,000 test result rows.
-
-Run the sequential pipeline:
-
-```bash
-/opt/jython/bin/jython \
-  -J-Xmx4g \
-  -J-cp /usr/share/java/postgresql-jdbc/postgresql.jar \
-  jython/pygrametl1.py
-```
-
-Run the parallel pipeline:
-
-```bash
-/opt/jython/bin/jython \
-  -J-Xmx4g \
-  -J-cp /usr/share/java/postgresql-jdbc/postgresql.jar \
-  jython/pygrametl2.py
-```
-
-## Tuning
-
-`tune.py` compares heap and GC settings using wall and CPU time:
-
-```bash
-.venv/bin/python jython/tune.py --pages 10 --repeats 3
-```
-
-It generates the source data unless `--skip-generate` is given and writes
-results to `data/jython_tuning.csv`.
-
-
-//TODO 
