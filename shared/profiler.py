@@ -134,6 +134,7 @@ class ETLProfiler:
     def results(self, directory):
         cpu = defaultdict(float)
         wall = defaultdict(int)
+        accumulated_wall_ns = 0
         active = defaultdict(int)
         opened = {}
         operations = set()
@@ -141,6 +142,7 @@ class ETLProfiler:
         end = start + self.wall_time_ns
 
         def events(file):
+            nonlocal accumulated_wall_ns
             keys = json.loads(file.with_suffix(".json").read_text())
             with file.open("rb", buffering=1048576) as stream:
                 while data := stream.read(RECORD.size):
@@ -154,6 +156,7 @@ class ETLProfiler:
                     groups = [("all",), ("phase", phase), ("own", phase, path)]
                     groups.extend(("op", phase, path[:i])
                                   for i in range(1, len(path) + 1))
+                    accumulated_wall_ns += hi - lo
                     c = c * (hi - lo) / (b - a)
                     for group in groups:
                         cpu[group] += c
@@ -178,7 +181,7 @@ class ETLProfiler:
                     for i in range(1, len(path) + 1)}
         inclusive = {key: timing(("op", *key)) for key in prefixes}
         exclusive = {key: timing(("own", *key)) for key in operations}
-        return phases, inclusive, exclusive, timing(("all",))
+        return phases, inclusive, exclusive, timing(("all",)), accumulated_wall_ns / 1e9
 
 
 def profile_function(function, profiler, phase, operation):
@@ -615,7 +618,9 @@ def print_operation(
 
 
 def print_results(profiler, implementation, pages, directory):
-    phases, inclusive, operations, (total_cpu, covered_wall) = profiler.results(directory)
+    phases, inclusive, operations, (total_cpu, covered_wall), accumulated_wall = (
+        profiler.results(directory)
+    )
     total_wall = actual_wall = profiler.wall_time_ns / 1e9
 
     print(f"\n{SEPARATOR}")
@@ -627,8 +632,6 @@ def print_results(profiler, implementation, pages, directory):
     print(f"Processed rows : {profiler.rows_processed:,}")
     print(f"Wall-clock time: {actual_wall:.2f} s")
     print(f"Profiled CPU   : {total_cpu:.2f} s")
-
-    wall_label = "Wall (s)"
 
     header = (
         f" {'Wall (s)':>12}"
@@ -691,8 +694,10 @@ def print_results(profiler, implementation, pages, directory):
         print(DIVIDER)
 
     print("\nParent operations include their indented suboperations.")
-    print("Wall % is relative to actual runtime; overlapping rows are not additive.")
+    print("Wall durations overlap across processes and are not additive.")
     print("CPU % is relative to total profiled CPU time.")
+    print("Chart shares are relative to accumulated profiled process time.")
+    print("Wait is non-CPU time, including idle worker coordination.")
 
 
     print()
