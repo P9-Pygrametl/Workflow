@@ -106,6 +106,30 @@ MODES = [
         ["-m", "shared.cpygrametl2_db"],
     ),
     Mode(
+        "cpygrametl1_csv",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "csv_impl.cpygrametl1_csv"],
+    ),
+    Mode(
+        "cpygrametl1_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl1_csv"],
+    ),
+    Mode(
+        "cpygrametl2_csv",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "csv_impl.cpygrametl2_csv"],
+    ),
+    Mode(
+        "cpygrametl2_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl2_csv"],
+    ),
+    Mode(
         "cpygrametl1_async_db",
         "cpython-3.15",
         CPYTHON,
@@ -128,6 +152,30 @@ MODES = [
         "cpython-3.15t",
         CPYTHON_NOGIL,
         ["-m", "shared.cpygrametl2_async_db"],
+    ),
+    Mode(
+        "cpygrametl1_async_csv",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "csv_impl.cpygrametl1_async_csv"],
+    ),
+    Mode(
+        "cpygrametl1_async_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl1_async_csv"],
+    ),
+    Mode(
+        "cpygrametl2_async_csv",
+        "cpython-3.15",
+        CPYTHON,
+        ["-m", "csv_impl.cpygrametl2_async_csv"],
+    ),
+    Mode(
+        "cpygrametl2_async_csv",
+        "cpython-3.15t",
+        CPYTHON_NOGIL,
+        ["-m", "csv_impl.cpygrametl2_async_csv"],
     ),
     Mode(
         "pipeline sequential",
