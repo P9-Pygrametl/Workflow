@@ -622,6 +622,7 @@ def print_results(profiler, implementation, pages, directory):
         profiler.results(directory)
     )
     total_wall = actual_wall = profiler.wall_time_ns / 1e9
+    total_wait = accumulated_wall - total_cpu
 
     print(f"\n{SEPARATOR}")
     print("ETL PERFORMANCE PROFILE".center(WIDTH))
@@ -632,6 +633,8 @@ def print_results(profiler, implementation, pages, directory):
     print(f"Processed rows : {profiler.rows_processed:,}")
     print(f"Wall-clock time: {actual_wall:.2f} s")
     print(f"Profiled CPU   : {total_cpu:.2f} s")
+    print(f"Accumulated wall: {accumulated_wall:.2f} s")
+    print(f"Total wait      : {total_wait:.2f} s")
 
     header = (
         f" {'Wall (s)':>12}"
@@ -696,9 +699,7 @@ def print_results(profiler, implementation, pages, directory):
     print("\nParent operations include their indented suboperations.")
     print("Wall durations overlap across processes and are not additive.")
     print("CPU % is relative to total profiled CPU time.")
-    print("Chart shares are relative to accumulated profiled process time.")
-    print("Wait is non-CPU time, including idle worker coordination.")
-
+    print("Wait is accumulated non-CPU time, including idle worker coordination.")
 
     print()
 
