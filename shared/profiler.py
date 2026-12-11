@@ -135,6 +135,7 @@ class ETLProfiler:
         cpu = defaultdict(float)
         wall = defaultdict(int)
         accumulated_wall_ns = 0
+        phase_wall_ns = defaultdict(int)
         active = defaultdict(int)
         opened = {}
         operations = set()
@@ -155,8 +156,11 @@ class ETLProfiler:
                     operations.add((phase, path))
                     groups = [("all",), ("phase", phase), ("own", phase, path)]
                     groups.extend(("op", phase, path[:i])
-                                  for i in range(1, len(path) + 1))
+                                for i in range(1, len(path) + 1))
+
                     accumulated_wall_ns += hi - lo
+                    phase_wall_ns[phase] += hi - lo
+
                     c = c * (hi - lo) / (b - a)
                     for group in groups:
                         cpu[group] += c
@@ -181,7 +185,20 @@ class ETLProfiler:
                     for i in range(1, len(path) + 1)}
         inclusive = {key: timing(("op", *key)) for key in prefixes}
         exclusive = {key: timing(("own", *key)) for key in operations}
-        return phases, inclusive, exclusive, timing(("all",)), accumulated_wall_ns / 1e9
+
+        phase_wall = {
+            phase: phase_wall_ns[phase] / 1e9
+            for phase in PHASES
+        }
+
+        return (
+            phases,
+            inclusive,
+            exclusive,
+            timing(("all",)),
+            accumulated_wall_ns / 1e9,
+            phase_wall,
+        )
 
 
 def profile_function(function, profiler, phase, operation):
@@ -618,9 +635,15 @@ def print_operation(
 
 
 def print_results(profiler, implementation, pages, directory):
-    phases, inclusive, operations, (total_cpu, covered_wall), accumulated_wall = (
-        profiler.results(directory)
-    )
+    (
+        phases,
+        inclusive,
+        operations,
+        (total_cpu, covered_wall),
+        accumulated_wall,
+        phase_wall,
+    ) = profiler.results(directory)
+
     total_wall = actual_wall = profiler.wall_time_ns / 1e9
     total_wait = accumulated_wall - total_cpu
 
@@ -642,28 +665,33 @@ def print_results(profiler, implementation, pages, directory):
         f" {'CPU %':>12}"
     )
 
-    print(f"\n{'Phase':<36}{header}")
-    print(DIVIDER)
+    phase_header = header + f" {'Wait (s)':>12}"
+    phase_divider = "-" * (36 + 4 * 13)
+
+    print(f"\n{'Phase':<36}{phase_header}")
+    print(phase_divider)
 
     for phase, name in PHASES.items():
         cpu, wall = phases[phase]
+        wait = phase_wall[phase] - cpu
+        cpu_share = cpu / total_cpu * 100 if total_cpu else 0
 
-        print_timing(
-            f"{phase} - {name}",
-            cpu,
-            wall,
-            total_cpu,
-            total_wall,
+        print(
+            f"{f'{phase} - {name}':<36}"
+            f" {wall:>12.2f}"
+            f" {cpu:>12.2f}"
+            f" {cpu_share:>11.2f}%"
+            f" {wait:>12.2f}"
         )
 
-    print(DIVIDER)
+    print(phase_divider)
 
-    print_timing(
-        "Total",
-        total_cpu,
-        total_wall,
-        total_cpu,
-        total_wall,
+    print(
+        f"{'Total':<36}"
+        f" {total_wall:>12.2f}"
+        f" {total_cpu:>12.2f}"
+        f" {100.0 if total_cpu else 0.0:>11.2f}%"
+        f" {total_wait:>12.2f}"
     )
 
     print("\nOperation breakdown")
