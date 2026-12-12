@@ -26,6 +26,7 @@ import psycopg
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from datagenerator.datagenerator_db import generate
+from run_all.affinity import DEFAULT_P_CORES, parse_cpu_list
 from run_all.config import (
     DW_CONFIG,
     MODES,
@@ -144,21 +145,6 @@ class ScalingStore:
             writer.writerows(cursor)
 
 
-def parse_cpu_list(spec):
-    """Parse a taskset-style CPU list such as '0-3,8,10-11'."""
-    cpus = []
-    for token in spec.split(","):
-        token = token.strip()
-        if not token:
-            continue
-        if "-" in token:
-            start, end = token.split("-", 1)
-            cpus.extend(range(int(start), int(end) + 1))
-        else:
-            cpus.append(int(token))
-    return cpus
-
-
 def expected_fact_rows():
     with psycopg.connect(**SOURCE_CONFIG) as connection:
         return connection.execute("SELECT count(*) FROM testresults").fetchone()[0]
@@ -256,7 +242,7 @@ def parse_args():
     parser.add_argument("--cores", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument(
         "--p-cores",
-        default="0-7",
+        default=DEFAULT_P_CORES,
         help=(
             "CPU IDs of the physical P-cores, in order. "
             "Example: 0-7 or 0,2,4,6,8,10,12,14."
@@ -312,7 +298,12 @@ def main():
         print(error)
         return 1
 
-    p_cores = parse_cpu_list(args.p_cores)
+    try:
+        p_cores = parse_cpu_list(args.p_cores)
+    except ValueError as error:
+        print(error)
+        return 1
+
     if max(args.cores) > len(p_cores):
         print(
             f"Requested {max(args.cores)} cores, "

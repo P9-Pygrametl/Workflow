@@ -101,6 +101,22 @@ changes are needed.
 Benchmarks load `data/tuned.json` when it exists. Use `--defaults` to ignore
 the tuned profile, or `--tuned path.json` to select another one.
 
+#### CPU pinning
+
+On the benchmark server (8 P-cores, 12 E-cores) both `run_all.main` and
+`run_all.tune` pin the whole workflow — data generation, warehouse resets,
+validation, and every ETL subprocess — to the P-cores. Start the databases
+with the scaling overlay so PostgreSQL stays on the E-cores:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.scaling.yml up -d
+```
+
+The defaults are `--p-cores 0-7` and `--e-cores 8-19`; override them per run
+or set `P_CORES`/`E_CORES` in `.env`. When Docker is reachable, the runners
+check the container affinity and warn if the overlay was not used. Use
+`--no-pin` on machines without those cores, where pinning is unsupported.
+
 #### Simulated source and warehouse latency
 
 `--latencies` takes one or more `SOURCE_RTT_MS,WAREHOUSE_RTT_MS` pairs. Every

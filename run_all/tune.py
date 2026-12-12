@@ -8,6 +8,11 @@ measured at least four times is selected and confirmed with fresh runs.
 
 Example:
     .venv/bin/python -m run_all.tune --pages 100 --repeats 2
+
+Pinning is on by default: every trial, its ETL child, data generation,
+and validation run on the P-cores, and PostgreSQL is expected on the
+E-cores (see docker-compose.scaling.yml). Use --no-pin on machines
+without those cores.
 """
 
 import argparse
@@ -27,6 +32,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from datagenerator.datagenerator import write_csv_files
 from datagenerator.datagenerator_db import generate
+from run_all.affinity import (
+    DEFAULT_E_CORES,
+    DEFAULT_P_CORES,
+    E_CORE_ENV,
+    P_CORE_ENV,
+    configure as configure_affinity,
+    format_cpu_list,
+    parse_cpu_list,
+)
 from run_all.config import (
     DW_CONFIG,
     MODES,
@@ -567,6 +581,28 @@ def parse_args():
         action="store_true",
         help="Print the search plan without running anything.",
     )
+    parser.add_argument(
+        "--p-cores",
+        default=os.getenv(P_CORE_ENV, DEFAULT_P_CORES),
+        help=(
+            "CPU IDs of the physical P-cores that run the workflow and all "
+            f"of its subprocesses (default: {DEFAULT_P_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--e-cores",
+        default=os.getenv(E_CORE_ENV, DEFAULT_E_CORES),
+        help=(
+            "CPU IDs of the E-cores that should run PostgreSQL. The "
+            "containers are pinned by docker-compose.scaling.yml, so this "
+            f"is only verified (default: {DEFAULT_E_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="Run without pinning the workflow to the P-cores.",
+    )
     args = parser.parse_args()
 
     if args.pages < 1:
@@ -577,6 +613,31 @@ def parse_args():
         parser.error("--passes must be at least 1")
     if args.min_samples < 1:
         parser.error("--min-samples must be at least 1")
+
+    try:
+        args.p_core_list = parse_cpu_list(args.p_cores)
+        args.e_core_list = parse_cpu_list(args.e_cores)
+    except ValueError as error:
+        parser.error(str(error))
+
+    if not args.no_pin:
+        overlap = sorted(set(args.p_core_list) & set(args.e_core_list))
+        if overlap:
+            parser.error(
+                f"P-cores and E-cores overlap: {format_cpu_list(overlap)}"
+            )
+
+        available = os.cpu_count() or 0
+        missing = [
+            cpu
+            for cpu in args.p_core_list + args.e_core_list
+            if cpu >= available
+        ]
+        if missing:
+            parser.error(
+                f"CPUs {format_cpu_list(missing)} do not exist; this "
+                f"machine reports {available} CPUs"
+            )
 
     return args
 
@@ -603,6 +664,11 @@ def main():
             )
         print(f"\nTotal runs: {total} (plus {len(modes) * args.repeats} confirmations)")
         return 0
+
+    if args.no_pin:
+        print("Pinning: disabled (--no-pin)")
+    elif not configure_affinity(args.p_core_list, args.e_core_list):
+        return 1
 
     if args.fresh and args.db.exists():
         print(f"Removing {args.db}")
