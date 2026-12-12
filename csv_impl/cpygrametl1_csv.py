@@ -1,34 +1,46 @@
-import time
+import os
+
 import psycopg
 import pygrametl
-import os
-from dotenv import load_dotenv
-import sys
 from pathlib import Path
+from dotenv import load_dotenv
 
 from pygrametl import ConnectionWrapper
-from pygrametl.datasources import CSVSource, MergeJoiningSource
-from pygrametl.tables import CachedDimension,\
-    SlowlyChangingDimension, BulkFactTable
-
-ROOT = Path(__file__).resolve().parent.parent
-
-# Allow imports from the repository root when running this file directly.
-sys.path.insert(0, str(ROOT))
+from pygrametl.datasources import MergeJoiningSource, CSVSource
+from pygrametl.tables import (
+    BulkFactTable,
+    CachedDimension,
+    SlowlyChangingDimension,
+)
 
 from helpers.helpers import (
     datehandling,
     extractdomaininfo,
     extractserverinfo,
 )
+from helpers.params import get_int
 
 load_dotenv()
+BASE = Path(__file__).resolve().parent.parent
+BULKSIZE = get_int("ETL_BULKSIZE", 250000)
+FETCHSIZE = get_int("ETL_FETCHSIZE", 5000)
+
 
 def create_etl():
     username = os.getenv("USERNAME")
+    source_database = os.getenv("SOURCE_DATABASE")
     dw_database = os.getenv("DW_DATABASE")
+    source_host = os.getenv("SOURCE_HOST", "localhost")
+    source_port_value = os.getenv("SOURCE_PORT", "5432")
     dw_host = os.getenv("DW_HOST", "localhost")
     dw_port_value = os.getenv("DW_PORT", "5432")
+
+    try:
+        source_port = int(source_port_value)
+    except ValueError:
+        raise ValueError(
+            f"SOURCE_PORT must be an integer, got {source_port_value!r}"
+        )
 
     try:
         dw_port = int(dw_port_value)
@@ -45,13 +57,15 @@ def create_etl():
         user=username,
     )
 
+    
+
     def pgcopybulkloader(
-        name,
-        atts,
-        fieldsep,
-        rowsep,
-        nullval,
-        filehandle,
+            name,
+            atts,
+            fieldsep,
+            rowsep,
+            nullval,
+            filehandle,
         ):
             sql = (
                 f"COPY {name}({', '.join(atts)}) FROM STDIN "
@@ -66,7 +80,6 @@ def create_etl():
     connection.setasdefault()
     connection.execute("SET search_path TO pygrametlexa")
     
-
     # Dimension and fact table objects
     pagedim = SlowlyChangingDimension(
         name="page",
@@ -121,13 +134,14 @@ def create_etl():
         keyrefs=["pageid", "testid", "dateid"],
         measures=["errors"],
         bulkloader=pgcopybulkloader,
-        bulksize=250000,
+        bulksize=BULKSIZE,
     )
 
-    downloadlog = CSVSource(open('DownloadLog.csv', 'r', 16384),
+    # Data sources
+    downloadlog = CSVSource(open(BASE / "DownloadLog.csv", 'r', 16384),
                         delimiter='\t')
 
-    testresults = CSVSource(open('TestResults.csv', 'r', 16384),
+    testresults = CSVSource(open(BASE / "TestResults.csv", 'r', 16384),
                         delimiter='\t')
 
 
@@ -138,18 +152,6 @@ def create_etl():
         "localfile",
     )
 
-    def export_dw_to_csv():
-        tables = ['page', 'test', 'date', 'testresults']
-        print("Exporting DW tables to CSV...")
-        for table in tables:
-            filename = f"./baselineCSV/{table}_export.csv"
-            sql = f"COPY pygrametlexa.{table} TO STDOUT WITH (FORMAT CSV, HEADER)"
-            with pgconn.cursor().copy(sql) as copy:
-                with open(filename, "wb") as f:
-                    for chunk in copy:
-                        f.write(chunk)
-            print(f"Saved: {filename}")
-
     return (
         connection,
         inputdata,
@@ -157,9 +159,7 @@ def create_etl():
         datedim,
         testdim,
         facttbl,
-        export_dw_to_csv,
     )
-
 
 
 def run_etl(
@@ -169,13 +169,10 @@ def run_etl(
     datedim,
     testdim,
     facttbl,
-    export_dw_to_csv,
     extract_domain=extractdomaininfo,
     extract_server=extractserverinfo,
     get_int=pygrametl.getint,
 ):
-    print(time.asctime())
-
     try:
         for row in inputdata:
             extract_domain(row)
@@ -198,32 +195,7 @@ def run_etl(
         connection.commit()
 
     finally:
-        # Flush and join decoupled dimension/fact table workers first
-        try:
-            pagedim.close()
-        except Exception:
-            pass
-
-        try:
-            facttbl.close()
-        except Exception:
-            pass
-
-        try:
-            datedim.close()
-        except Exception:
-            pass
-
-        try:
-            testdim.close()
-        except Exception:
-            pass
-
-        export_dw_to_csv()
         connection.close()
-
-    print(time.asctime())
-
 
 def main():
     etl = create_etl()

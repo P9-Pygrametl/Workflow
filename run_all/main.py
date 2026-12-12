@@ -24,6 +24,7 @@ import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from datagenerator.datagenerator import write_csv_files
 from datagenerator.datagenerator_db import generate
 from run_all.config import (
     DW_CONFIG,
@@ -31,6 +32,7 @@ from run_all.config import (
     RESULTS_DB,
     SCHEMA_FILE,
     TUNED_FILE,
+    ROOT,
     Mode,
 )
 from run_all.latency import (
@@ -296,6 +298,7 @@ def run_page_size(
     """Generate data for one page size and run every mode against it."""
     print(f"\n=== Workload size: {pages} pages ===")
     generate(pages)
+    write_csv_files(ROOT, page_count=pages)
 
     results = []
 
@@ -395,6 +398,11 @@ def main() -> int:
 
     print(f"\nResults written to: {RESULTS_DB.resolve()}")
     print(f"Status: {'FAILED' if failed else 'OK'}")
+
+    # Clean up the generated CSV files
+    for f in ROOT.glob("*.csv"):
+        f.unlink()
+
     return 1 if failed else 0
 
 
