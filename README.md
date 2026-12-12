@@ -101,6 +101,27 @@ changes are needed.
 Benchmarks load `data/tuned.json` when it exists. Use `--defaults` to ignore
 the tuned profile, or `--tuned path.json` to select another one.
 
+#### Simulated source and warehouse latency
+
+`--latencies` takes one or more `SOURCE_RTT_MS,WAREHOUSE_RTT_MS` pairs. Every
+mode runs once for every pair, with both connections routed through
+Toxiproxy:
+
+```bash
+.venv/bin/python -m run_all.main \
+  --page-sizes 100 --repeats 3 \
+  --latencies 0,0 50,0 50,25
+```
+
+Values are round-trip times in milliseconds, split evenly between the
+upstream and downstream directions. Data generation, warehouse resets, and
+validation still use direct database connections. An explicit `0,0` pair is
+the zero-latency proxied baseline. When `--latencies` is omitted, the
+implementations connect directly to both databases as before.
+
+Both latency columns are stored in `data/results.db`; `NULL` means a direct
+connection, while `0` means the proxied baseline.
+
 ### Tuning the implementations
 
 `run_all.tune` uses coordinate descent: for each mode it evaluates every
@@ -140,7 +161,8 @@ database; add `--skip-generate` to reuse the existing source data, or
 |-------|------------------------------------------|
 | 55432 | PostgreSQL source database (direct)      |
 | 15432 | PostgreSQL source through Toxiproxy      |
-| 55433 | PostgreSQL target warehouse              |
+| 55433 | PostgreSQL target warehouse (direct)     |
+| 15433 | PostgreSQL warehouse through Toxiproxy   |
 | 8474  | Toxiproxy API                            |
 | 8080  | sqlite-web UI for benchmark results      |
 
