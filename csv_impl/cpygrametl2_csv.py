@@ -1,22 +1,17 @@
 import os
-from pathlib import Path
-import sys
-import time
 
 from dotenv import load_dotenv
 import psycopg
 import pygrametl
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-
-# Allow imports from the repository root when running this file directly.
-sys.path.insert(0, str(ROOT))
+load_dotenv()
 
 from pygrametl import ConnectionWrapper
 from pygrametl.datasources import (
-    CSVSource,
     MergeJoiningSource,
     ProcessSource,
+    CSVSource,
     TransformingSource,
 )
 from pygrametl.parallel import (
@@ -38,37 +33,34 @@ from helpers.helpers import (
     extractdomaininfo,
     extractserverinfo,
 )
+from helpers.params import get_int
 
-BATCHSIZE = 500
-load_dotenv()
-
-
-def pgcopybulkloader(name, atts, fieldsep, rowsep, nullval, filename):
-    connection = pygrametl.getdefaulttargetconnection()
-    if connection is None:
-        raise RuntimeError("DW connection wrapper is not initialized")
-
-    sql = (
-        f"COPY {name}({', '.join(atts)}) FROM STDIN "
-        f"WITH (FORMAT text, DELIMITER '{fieldsep}', NULL '{nullval}')"
-    )
-    with open(filename, "rb") as f, connection.cursor().copy(sql) as copy:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            copy.write(chunk)
+BASE = Path(__file__).resolve().parent.parent
+BATCHSIZE = get_int("ETL_BATCHSIZE", 500)
+QUEUESIZE = get_int("ETL_QUEUESIZE", 10)
+BULKSIZE = get_int("ETL_BULKSIZE", 250000)
+FETCHSIZE = get_int("ETL_FETCHSIZE", 5000)
 
 
 def create_etl():
     username = os.getenv("USERNAME")
+    source_database = os.getenv("SOURCE_DATABASE")
     dw_database = os.getenv("DW_DATABASE")
+    source_host = os.getenv("SOURCE_HOST", "localhost")
+    source_port_value = os.getenv("SOURCE_PORT", "5432")
     dw_host = os.getenv("DW_HOST", "localhost")
     dw_port_value = os.getenv("DW_PORT", "5432")
+
+    try:
+        source_port = int(source_port_value)
+    except ValueError:
+        raise ValueError(f"SOURCE_PORT must be an integer, got {source_port_value!r}")
 
     try:
         dw_port = int(dw_port_value)
     except ValueError:
         raise ValueError(f"DW_PORT must be an integer, got {dw_port_value!r}")
 
-    # Connection to target DW
     pgconn = psycopg.connect(
         host=dw_host,
         port=dw_port,
@@ -76,11 +68,20 @@ def create_etl():
         user=username,
     )
 
+    def pgcopybulkloader(name, atts, fieldsep, rowsep, nullval, filename):
+        sql = (
+            f"COPY {name}({', '.join(atts)}) FROM STDIN "
+            f"WITH (FORMAT text, DELIMITER '{fieldsep}', NULL '{nullval}')"
+        )
+        with open(filename, "rb") as f, pgconn.cursor().copy(sql) as copy:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                copy.write(chunk)
+
     shrdconn = shareconnectionwrapper(
         ConnectionWrapper(pgconn), 10, (pgcopybulkloader,)
     )
     shrdconn.execute("set search_path to pygrametlexa")
-
+    # Sequence factory is created local to this call run to ensure thread-safety
     idfactory = getsharedsequencefactory(0)
 
     def getpagediminstances():
@@ -111,7 +112,7 @@ def create_etl():
                     targetconnection=shrdconn.copy(),
                 ),
                 batchsize=BATCHSIZE,
-                queuesize=10,
+                queuesize=QUEUESIZE,
             )
 
     pagedim = DimensionPartitioner([pd for pd in getpagediminstances()])
@@ -141,43 +142,30 @@ def create_etl():
             name="testresults",
             keyrefs=["pageid", "testid", "dateid"],
             measures=["errors"],
-            bulksize=250000,
+            bulksize=BULKSIZE,
             bulkloader=shrdconn.copy().pgcopybulkloader,
             usefilename=True,
         ),
         batchsize=BATCHSIZE,
-        queuesize=10,
+        queuesize=QUEUESIZE,
         consumes=pagedim.parts,
         returnvalues=False,
     )
 
-    downloadlog = CSVSource(open("DownloadLog.csv", "r", 16384), delimiter="\t")
+    downloadlog = CSVSource(open(BASE / "DownloadLog.csv", 'r', 16384),
+                        delimiter='\t')
 
-    testresults = CSVSource(open("TestResults.csv", "r", 16384), delimiter="\t")
+    testresults = CSVSource(open(BASE / "TestResults.csv", 'r', 16384),
+                        delimiter='\t')
 
-    joineddata = MergeJoiningSource(
-        downloadlog, "localfile", testresults, "localfile"
-    )
+    joineddata = MergeJoiningSource(downloadlog, "localfile", testresults, "localfile")
 
     transformeddata = TransformingSource(
         joineddata, extractdomaininfo, extractserverinfo, convertsize
     )
 
-    inputdata = ProcessSource(
-        transformeddata, batchsize=BATCHSIZE, queuesize=10
-    )
-
-    def export_dw_to_csv():
-        tables = ["page", "test", "date", "testresults"]
-        print("Exporting DW tables to CSV...")
-        for table in tables:
-            filename = f"./nogilCSV/{table}_export.csv"
-            sql = f"COPY pygrametlexa.{table} TO STDOUT WITH (FORMAT CSV, HEADER)"
-            with pgconn.cursor().copy(sql) as copy:
-                with open(filename, "wb") as f:
-                    for chunk in copy:
-                        f.write(chunk)
-            print(f"Saved: {filename}")
+    # ProcessSource will also spawn worker threads.
+    inputdata = ProcessSource(transformeddata, batchsize=BATCHSIZE, queuesize=QUEUESIZE)
 
     return (
         shrdconn,
@@ -186,7 +174,6 @@ def create_etl():
         datedim,
         testdim,
         facttbl,
-        export_dw_to_csv,
     )
 
 
@@ -197,58 +184,27 @@ def run_etl(
     datedim,
     testdim,
     facttbl,
-    export_dw_to_csv,
     get_int=pygrametl.getint,
 ):
-    print(time.asctime())
-
     try:
         for row in inputdata:
-
             row["size"] = get_int(row["size"])
 
-            # Use a separate dictionary for the fact record
             fact = {"errors": row["errors"]}
             fact["pageid"] = pagedim.scdensure(row)
-            fact["dateid"] = datedim.ensure(
-                row,
-                {"date": "downloaddate"},
-            )
-            fact["testid"] = testdim.lookup(
-                row,
-                {"testname": "test"},
-            )
-
+            fact["dateid"] = datedim.ensure(row, {"date": "downloaddate"})
+            fact["testid"] = testdim.lookup(row, {"testname": "test"})
             facttbl.insert(fact)
 
         shrdconn.commit()
-
     finally:
-        # Flush and join decoupled dimension/fact table workers first
-        try:
-            pagedim.close()
-        except Exception:
-            pass
+        # Stop the decoupled workers before closing the connections.
+        for part in pagedim.parts:
+            part.shutdowndecoupled()
+        facttbl.shutdowndecoupled()
 
-        try:
-            facttbl.close()
-        except Exception:
-            pass
-
-        try:
-            datedim.close()
-        except Exception:
-            pass
-
-        try:
-            testdim.close()
-        except Exception:
-            pass
-
-        export_dw_to_csv()
+        # Close all data sources and connections
         shrdconn.close()
-
-    print(time.asctime())
 
 
 def main():

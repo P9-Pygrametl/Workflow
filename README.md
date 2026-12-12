@@ -48,6 +48,46 @@ uv pip install --python .venv-t/bin/python -e ../pygrametl #/path/to/pygrametl
 uv pip install --python .venv-t/bin/python -r requirements.txt
 ```
 
+### Adding Jython support
+`jython/pygrametl1.py` and `jython/pygrametl2.py` are adaptations of the
+original pygrametl Jython workflows, using PostgreSQL sources and writes to a PostgreSQL warehouse over JDBC. 
+`run_all` benchmarks them alongside the CPython modes.
+
+Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
+Python 2.7. On Arch Linux:
+
+```bash
+sudo pacman -S jdk8-openjdk jython
+sudo archlinux-java set java-8-openjdk
+yay -S postgresql-jdbc
+
+/opt/jython/bin/pip-jython install --user "pygrametl==2.6"
+```
+
+The Arch package does not put Jython on `PATH`. Find where Jython and the JDBC
+driver were installed with:
+
+```bash
+# Jython executable
+pacman -Ql jython | grep '/bin/jython$'      # /opt/jython/bin/jython
+
+
+# PostgreSQL JDBC driver
+pacman -Ql postgresql-jdbc | grep '\.jar$'   # /usr/share/java/postgresql-jdbc/postgresql.jar
+```
+
+If your paths differ, override
+them with environment variables (export them or add them to `.env`):
+
+```bash
+JYTHON=/opt/jython/bin/jython
+JYTHON_JDBC_JAR=/usr/share/java/postgresql-jdbc/postgresql.jar
+JYTHON_HEAP=4g   # optional, defaults to 4g
+```
+
+[`run_all/config.py`](run_all/config.py#L36) reads these variables, so no code
+changes are needed. 
+
 ### Running it 
 
 ```bash
@@ -60,6 +100,27 @@ uv pip install --python .venv-t/bin/python -r requirements.txt
 
 Benchmarks load `data/tuned.json` when it exists. Use `--defaults` to ignore
 the tuned profile, or `--tuned path.json` to select another one.
+
+#### Simulated source and warehouse latency
+
+`--latencies` takes one or more `SOURCE_RTT_MS,WAREHOUSE_RTT_MS` pairs. Every
+mode runs once for every pair, with both connections routed through
+Toxiproxy:
+
+```bash
+.venv/bin/python -m run_all.main \
+  --page-sizes 100 --repeats 3 \
+  --latencies 0,0 50,0 50,25
+```
+
+Values are round-trip times in milliseconds, split evenly between the
+upstream and downstream directions. Data generation, warehouse resets, and
+validation still use direct database connections. An explicit `0,0` pair is
+the zero-latency proxied baseline. When `--latencies` is omitted, the
+implementations connect directly to both databases as before.
+
+Both latency columns are stored in `data/results.db`; `NULL` means a direct
+connection, while `0` means the proxied baseline.
 
 ### Tuning the implementations
 
@@ -100,7 +161,8 @@ database; add `--skip-generate` to reuse the existing source data, or
 |-------|------------------------------------------|
 | 55432 | PostgreSQL source database (direct)      |
 | 15432 | PostgreSQL source through Toxiproxy      |
-| 55433 | PostgreSQL target warehouse              |
+| 55433 | PostgreSQL target warehouse (direct)     |
+| 15433 | PostgreSQL warehouse through Toxiproxy   |
 | 8474  | Toxiproxy API                            |
 | 8080  | sqlite-web UI for benchmark results      |
 
@@ -142,8 +204,3 @@ docker compose down -v     # also delete the source and warehouse volumes
 
 The generated source and warehouse data live in the `source_pgdata` and
 `dw_pgdata` volumes and survive a plain `down`.
-
-## Legacy pipeline
-
-The original Jython pygrametl pipeline is kept for comparison only and is
-documented separately in [`jython/README.md`](jython/README.md).
