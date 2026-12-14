@@ -1,784 +1,815 @@
+"""Low-overhead sampling profiler for the sequential and multiprocessing ETLs.
+
+The profiler compares a clean benchmark run with a sampled run on the same
+machine, configuration, and workload.  Sampling uses Python 3.15's built-in
+statistical profiler so the measured wall-clock time and CPU utilization stay
+close to normal execution.
+
+Usage:
+    .venv/bin/python -m shared.profiler --pages 10 25 --repeats 1
+"""
+
+from __future__ import annotations
+
 import argparse
+import contextlib
+import io
 import json
-import multiprocessing
 import os
-
-from collections import defaultdict
-from contextlib import ExitStack
-from functools import wraps
-from heapq import merge
-from multiprocessing.process import BaseProcess
+import resource
+import subprocess
+import tempfile
+import threading
+import time
+from collections import Counter
+from collections.abc import Iterable
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from struct import Struct
-from tempfile import TemporaryDirectory
-from time import perf_counter_ns, thread_time_ns
-from unittest.mock import patch
-from typing import BinaryIO
 
+import psutil
 import psycopg
-import pygrametl
-
-from pygrametl.datasources import (
-    SQLSource,
-    MergeJoiningSource,
-    ProcessSource,
+from profiling.sampling.collector import extract_lineno
+from profiling.sampling.constants import (
+    PROFILING_MODE_WALL,
+    THREAD_STATUS_HAS_GIL,
+    THREAD_STATUS_ON_CPU,
 )
+from profiling.sampling.sample import sample
+from profiling.sampling.stack_collector import CollapsedStackCollector
 
-from pygrametl.parallel import SharedConnectionWrapperClient
-from pygrametl.tables import (
-    SlowlyChangingDimension,
-    BulkFactTable,
-)
-
-from helpers.helpers import extractdomaininfo, extractserverinfo
 from datagenerator.datagenerator_db import generate
-from run_all.config import DW_CONFIG, SCHEMA_FILE
-from . import cpygrametl1_db, cpygrametl2_db
+from run_all.config import DW_CONFIG, MODES, SCHEMA_FILE, TUNED_FILE, Mode
+from run_all.main import apply_profile, load_profile
+from run_all.measure import Measurement, run_child, tree_memory_bytes
+from run_all.tuning import build_environment
 
-
+ROOT = Path(__file__).resolve().parent.parent
+TARGETS = {
+    "sequential": ("cpygrametl1_db", "cpython-3.15"),
+    "multiprocessing": ("cpygrametl2_db", "cpython-3.15"),
+}
 PHASES = {
-    "E": "Extraction",
-    "T": "Transformation",
-    "L": "Loading",
+    "E": "Extract",
+    "T": "Transform",
+    "L": "Load",
+    "O": "Other/unclassified",
 }
 
-WIDTH = 75
-SEPARATOR = "=" * WIDTH
-DIVIDER = "-" * WIDTH
+
+@dataclass
+class SampleRun:
+    wall_seconds: float
+    cpu_seconds: float
+    peak_pss_mb: float | None
+    returncode: int
+    error: str | None
+    samples: Counter = field(default_factory=Counter)
+    cpu_samples: Counter = field(default_factory=Counter)
+    process_samples: dict[int, int] = field(default_factory=dict)
+    sampler_errors: list[str] = field(default_factory=list)
 
 
-RECORD = Struct("<qqqI")
+@dataclass
+class Classification:
+    phase: str
+    operation: str
 
 
-class ETLProfiler:
-    def __init__(self):
-        self.stack = []
-        self.keys = []
-        self.indices = {}
-        self.trace: BinaryIO | None = None
-        self.rows_processed = 0
-        self.start_ns = 0
-        self.wall_time_ns = 0
+class ETLCollector(CollapsedStackCollector):
+    """Aggregate stacks in memory and split wall/CPU samples by thread state."""
 
-    def begin(self, directory, worker=False):
-        self.stack.clear()
-        self.keys.clear()
-        self.indices.clear()
-        self.rows_processed = 0
-        self.directory = directory
-        self.worker = worker
-        self.trace = (directory / f"{os.getpid()}.bin").open("wb", buffering=1048576)
-        self.last_wall = perf_counter_ns()
-        self.last_cpu = thread_time_ns()
+    def __init__(self, sample_interval_usec):
+        super().__init__(sample_interval_usec)
+        self.cpu_counter: Counter = Counter()
 
-    def index(self, key):
-        if key not in self.indices:
-            self.indices[key] = len(self.keys)
-            self.keys.append(key)
-        return self.indices[key]
-
-    def transition(self):
-        if self.trace is None:
-            return
-        wall = perf_counter_ns()
-        cpu = thread_time_ns()
-        if self.stack or self.worker:
-            index = self.stack[-1] if self.stack else self.index(("?", ()))
-            if wall > self.last_wall:
-                self.trace.write(RECORD.pack(
-                    self.last_wall, wall, cpu - self.last_cpu, index
-                ))
-        self.last_wall = perf_counter_ns()
-        self.last_cpu = thread_time_ns()
-
-    def enter(self, phase, operation):
-        if self.trace is None:
-            return
-        self.transition()
-        path = (operation,)
-        if self.stack:
-            parent_phase, parent_path = self.keys[self.stack[-1]]
-            if parent_phase == phase:
-                path = (*parent_path, operation)
-        self.stack.append(self.index((phase, path)))
-        self.last_wall = perf_counter_ns()
-        self.last_cpu = thread_time_ns()
-
-    def leave(self):
-        if self.trace is None:
-            return
-        self.transition()
-        self.stack.pop()
-        self.last_wall = perf_counter_ns()
-        self.last_cpu = thread_time_ns()
-
-    def finish(self):
-        if self.trace is None:
-            return
-
-        self.transition()
-        self.trace.close()
-        self.trace = None
-        # Preserve the original worker coordination categories.
-        phases = {phase for phase, _ in self.keys}
-        if phases.intersection({"E", "T"}):
-            residual = ("T", ("Source worker coordination",))
-        elif "L" in phases:
-            residual = ("L", ("Load worker coordination",))
-        else:
-            residual = None
-        keys = [residual if phase == "?" else (phase, path)
-                for phase, path in self.keys]
-        (self.directory / f"{os.getpid()}.json").write_text(json.dumps(keys))
-
-    def results(self, directory):
-        cpu = defaultdict(float)
-        wall = defaultdict(int)
-        accumulated_wall_ns = 0
-        phase_wall_ns = defaultdict(int)
-        active = defaultdict(int)
-        opened = {}
-        operations = set()
-        start = self.start_ns
-        end = start + self.wall_time_ns
-
-        def events(file):
-            nonlocal accumulated_wall_ns
-            keys = json.loads(file.with_suffix(".json").read_text())
-            with file.open("rb", buffering=1048576) as stream:
-                while data := stream.read(RECORD.size):
-                    a, b, c, index = RECORD.unpack(data)
-                    lo, hi = max(a, start), min(b, end)
-                    if lo >= hi or keys[index] is None:
-                        continue
-                    phase, path = keys[index]
-                    path = tuple(path)
-                    operations.add((phase, path))
-                    groups = [("all",), ("phase", phase), ("own", phase, path)]
-                    groups.extend(("op", phase, path[:i])
-                                for i in range(1, len(path) + 1))
-
-                    accumulated_wall_ns += hi - lo
-                    phase_wall_ns[phase] += hi - lo
-
-                    c = c * (hi - lo) / (b - a)
-                    for group in groups:
-                        cpu[group] += c
-                    yield lo, 1, groups
-                    yield hi, -1, groups
-
-        streams = [events(file) for file in directory.glob("*.bin")]
-        for timestamp, change, groups in merge(*streams, key=lambda x: x[0]):
-            for group in groups:
-                previous = active[group]
-                active[group] += change
-                if previous == 0 and change == 1:
-                    opened[group] = timestamp
-                elif active[group] == 0:
-                    wall[group] += timestamp - opened.pop(group)
-
-        def timing(group):
-            return cpu[group] / 1e9, wall[group] / 1e9
-
-        phases = {phase: timing(("phase", phase)) for phase in PHASES}
-        prefixes = {(phase, path[:i]) for phase, path in operations
-                    for i in range(1, len(path) + 1)}
-        inclusive = {key: timing(("op", *key)) for key in prefixes}
-        exclusive = {key: timing(("own", *key)) for key in operations}
-
-        phase_wall = {
-            phase: phase_wall_ns[phase] / 1e9
-            for phase in PHASES
-        }
-
-        return (
-            phases,
-            inclusive,
-            exclusive,
-            timing(("all",)),
-            accumulated_wall_ns / 1e9,
-            phase_wall,
-        )
+    def collect(self, stack_frames, timestamps_us=None):
+        weight = len(timestamps_us) if timestamps_us else 1
+        for interpreter_info in stack_frames:
+            for thread_info in interpreter_info.threads:
+                frames = self._filter_internal_frames(thread_info.frame_info)
+                if not frames:
+                    continue
+                call_tree = tuple(
+                    (frame[0], extract_lineno(frame[1]), frame[2])
+                    for frame in reversed(frames)
+                )
+                key = (call_tree, thread_info.thread_id)
+                self.stack_counter[key] += weight
+                if thread_info.status & (
+                    THREAD_STATUS_HAS_GIL | THREAD_STATUS_ON_CPU
+                ):
+                    self.cpu_counter[key] += weight
 
 
-def profile_function(function, profiler, phase, operation):
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        profiler.enter(phase, operation)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            profiler.leave()
-    return wrapper
-
-
-def profile_iterator(
-    function, profiler, phase, operation, count_rows=False
-):
-    """Measure iterator execution without measuring suspended time."""
-
-    create = profile_function(
-        lambda *args, **kwargs: iter(function(*args, **kwargs)),
-        profiler,
-        phase,
-        operation,
-    )
-
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        iterator = create(*args, **kwargs)
-
-        advance = profile_function(
-            iterator.__next__, profiler, phase, operation
-        )
-
-        while True:
-            try:
-                row = advance()
-            except StopIteration:
-                return
-
-            yield row
-
-            if count_rows:
-                profiler.rows_processed += 1
-
-    return wrapper
-
-
-def patch_method(stack, profiler, obj, method, phase, operation):
-    original = getattr(obj, method, None)
-
-    if callable(original):
-        wrapped = profile_function(
-            original, profiler, phase, operation
-        )
-
-        stack.enter_context(patch.object(obj, method, wrapped))
-
-
-def patch_source(
-    stack, profiler, source, phase, operation, count_rows=False
-):
-    wrapped = profile_iterator(
-        source.__iter__, profiler, phase, operation, count_rows
-    )
-
-    stack.enter_context(
-        patch.object(source, "__iter__", wrapped)
+def find_mode(implementation: str, runtime: str) -> Mode:
+    for mode in MODES:
+        if mode.implementation == implementation and mode.runtime == runtime:
+            return mode
+    raise RuntimeError(
+        f"No benchmark mode for {implementation}@{runtime}"
     )
 
 
-def reset_warehouse():
+def reset_warehouse() -> None:
     with psycopg.connect(**DW_CONFIG) as connection:
         connection.execute(SCHEMA_FILE.read_text())
 
 
-def database_operations(connection, prefix="", request=False):
-    execution = "SQL request" if request else "SQL execution"
-    batch = "Batch SQL request" if request else "Batch SQL execution"
-
-    return [
-        (connection, "execute", f"{prefix}{execution}"),
-        (connection, "executemany", f"{prefix}{batch}"),
-        (connection, "fetchone", f"{prefix}Row retrieval"),
-        (connection, "fetchonetuple", f"{prefix}Tuple retrieval"),
-    ]
+def rusage_cpu_seconds() -> float:
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
 
 
-def profile_sequential(create_etl, run_etl, directory):
-    profiler = ETLProfiler()
-    etl = create_etl()
+def descendants(pid: int) -> list[psutil.Process]:
+    try:
+        process = psutil.Process(pid)
+    except psutil.Error:
+        return []
 
-    connection, _, _, _, pagedim, datedim, testdim, facttbl = etl
+    try:
+        return [process, *process.children(recursive=True)]
+    except psutil.Error:
+        return [process]
 
-    operations = [
-        (pagedim, "scdensure", "Page dimension"),
-        (datedim, "ensure", "Date dimension"),
-        (testdim, "lookup", "Test dimension"),
-        (facttbl, "insert", "Fact insertion"),
-        (facttbl, "endload", "Bulk loading"),
-        (connection, "commit", "Transaction commit"),
-        *database_operations(connection),
-    ]
 
-    transformations = {
-        "extract_domain": (extractdomaininfo, "Domain parsing"),
-        "extract_server": (extractserverinfo, "Server parsing"),
-        "get_int": (pygrametl.getint, "Size conversion"),
-    }
-
-    with ExitStack() as stack:
-        patch_source(
-            stack,
-            profiler,
-            SQLSource,
-            "E",
-            "Source data retrieval",
-        )
-
-        patch_source(
-            stack,
-            profiler,
-            MergeJoiningSource,
-            "T",
-            "Source merging",
-            True,
-        )
-
-        for obj, method, name in operations:
-            patch_method(
-                stack, profiler, obj, method, "L", name
-            )
-
-        wrapped_transformations = {
-            key: profile_function(func, profiler, "T", name)
-            for key, (func, name) in transformations.items()
-        }
-
-        print("Executing sequential ETL...", flush=True)
-
-        profiler.begin(directory)
-        profiler.start_ns = perf_counter_ns()
+def _sampler_worker(
+    pid: int,
+    interval_us: int,
+    blocking: bool,
+    collectors: list[tuple[int, ETLCollector]],
+    errors: list[str],
+) -> None:
+    collector = ETLCollector(interval_us)
+    for attempt in range(3):
         try:
-            run_etl(*etl, **wrapped_transformations)
-        finally:
-            profiler.wall_time_ns = perf_counter_ns() - profiler.start_ns
-            profiler.finish()
-
-    return profiler
-
-
-def collect_workers(stack, profiler, directory):
-    """Collect local profiling measurements from forked processes."""
-
-    workers = []
-    original_start = BaseProcess.start
-    original_run = BaseProcess.run
-
-    def start_worker(process):
-        method = (
-            getattr(process, "_start_method", None)
-            or multiprocessing.get_start_method()
-        )
-
-        if method != "fork":
-            raise RuntimeError(
-                "Multiprocessing profiling requires fork."
+            sample(
+                pid,
+                collector,
+                duration_sec=None,
+                all_threads=False,
+                mode=PROFILING_MODE_WALL,
+                blocking=blocking,
             )
-
-        target = getattr(process, "_target", None)
-        target_name = getattr(target, "__qualname__", "")
-
-        original_start(process)
-
-        # The sequence factory remains alive after ETL execution.
-        if target_name == "getsharedsequencefactory.<locals>.valuegenerator":
+            collectors.append((pid, collector))
+            return
+        except SystemExit as exception:
+            # The target may still be starting its interpreter.
+            if "No interpreter state" in str(exception) and attempt < 2:
+                time.sleep(0.05)
+                continue
+            errors.append(f"pid {pid}: {exception!r}")
+            return
+        except BaseException as exception:  # noqa: BLE001
+            errors.append(f"pid {pid}: {exception!r}")
             return
 
-        workers.append(process)
 
-    def run_worker(process):
-        target = getattr(process, "_target", None)
-        if getattr(target, "__qualname__", "") == "getsharedsequencefactory.<locals>.valuegenerator":
-            return original_run(process)
-        profiler.begin(directory, worker=True)
-        try:
-            return original_run(process)
-        finally:
-            profiler.finish()
+def sample_tree(
+    command: list[str],
+    environment: dict[str, str],
+    *,
+    interval_us: int = 2000,
+    blocking: bool = True,
+) -> SampleRun:
+    """Run a target process tree under the sampling profiler in memory."""
 
-    stack.enter_context(
-        patch.object(BaseProcess, "start", start_worker)
-    )
+    cpu_start = rusage_cpu_seconds()
+    wall_start = time.perf_counter()
+    peak_pss = None
+    collectors: list[tuple[int, ETLCollector]] = []
+    collector_errors: list[str] = []
+    process_samples: dict[int, int] = {}
+    threads: list[threading.Thread] = []
+    seen: set[int] = set()
 
-    stack.enter_context(
-        patch.object(BaseProcess, "run", run_worker)
-    )
-
-    return workers
-
-
-def profile_multiprocessing(create_etl, run_etl, directory):
-    profiler = ETLProfiler()
-
-    with ExitStack() as stack:
-        workers = collect_workers(stack, profiler, directory)
-
-        patch_source(
-            stack,
-            profiler,
-            SQLSource,
-            "E",
-            "Source data retrieval",
+    with tempfile.TemporaryFile("w+") as stdout_file, tempfile.TemporaryFile(
+        "w+"
+    ) as stderr_file:
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            env=environment,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            text=True,
         )
+        last_memory_poll = 0.0
 
-        patch_source(
-            stack,
-            profiler,
-            MergeJoiningSource,
-            "T",
-            "Source merging",
-        )
+        # The sampling profiler prints per-process statistics.  Keep them out
+        # of the clean summary; only the aggregated report is shown.
+        with contextlib.ExitStack() as stack:
+            sink = io.StringIO()
+            stack.enter_context(redirect_stdout(sink))
+            stack.enter_context(redirect_stderr(sink))
 
-        patch_source(
-            stack,
-            profiler,
-            ProcessSource,
-            "T",
-            "Transformed row retrieval",
-            True,
-        )
+            # Give the target time to initialize its interpreter so the
+            # sampler can attach to the main process.
+            time.sleep(0.05)
 
-        transformations = [
-            ("extractdomaininfo", "Domain parsing"),
-            ("extractserverinfo", "Server parsing"),
-            ("convertsize", "Size conversion"),
-        ]
+            while process.poll() is None:
+                now = time.perf_counter()
+                for child in descendants(process.pid):
+                    if child.pid not in seen:
+                        seen.add(child.pid)
+                        thread = threading.Thread(
+                            target=_sampler_worker,
+                            args=(
+                                child.pid,
+                                interval_us,
+                                blocking,
+                                collectors,
+                                collector_errors,
+                            ),
+                            daemon=True,
+                        )
+                        thread.start()
+                        threads.append(thread)
 
-        for method, name in transformations:
-            patch_method(
-                stack,
-                profiler,
-                cpygrametl2_db,
-                method,
-                "T",
-                name,
-            )
+                if now - last_memory_poll >= 0.05:
+                    pss, _ = tree_memory_bytes(process.pid)
+                    if pss is not None:
+                        peak_pss = max(peak_pss or 0, pss)
+                    last_memory_poll = now
 
-        worker_operations = [
-            # Actual dimension and fact operations.
-            (SlowlyChangingDimension, "scdensure", "Page dimension"),
-            (BulkFactTable, "insert", "Fact insertion"),
-            (BulkFactTable, "endload", "Bulk loading"),
+                time.sleep(0.01)
 
-            # Client-side database requests.
-            *database_operations(
-                SharedConnectionWrapperClient,
-                request=True,
-            ),
+            process.wait()
+            wall_seconds = time.perf_counter() - wall_start
+            for thread in threads:
+                thread.join(timeout=5)
 
-            # Actual database execution in the shared server.
-            *database_operations(
-                pygrametl.ConnectionWrapper,
-                prefix="Shared ",
-            ),
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        output = stderr_file.read().strip() or stdout_file.read().strip()
 
-            (
-                pygrametl.ConnectionWrapper,
-                "commit",
-                "Transaction commit",
-            ),
-        ]
+    cpu_seconds = rusage_cpu_seconds() - cpu_start
+    merged: Counter = Counter()
+    merged_cpu: Counter = Counter()
+    for pid, collector in collectors:
+        per_process = 0
+        for (call_tree, _thread_id), count in collector.stack_counter.items():
+            merged[call_tree] += count
+            per_process += count
+        for (call_tree, _thread_id), count in collector.cpu_counter.items():
+            merged_cpu[call_tree] += count
+        if per_process:
+            process_samples[pid] = per_process
 
-        for obj, method, name in worker_operations:
-            patch_method(
-                stack, profiler, obj, method, "L", name
-            )
-
-        # Profile actual PostgreSQL COPY execution in the server.
-        original_share = cpygrametl2_db.shareconnectionwrapper
-
-        def share_connection(connection, maxclients=10, userfuncs=()):
-            functions = tuple(
-                profile_function(
-                    func, profiler, "L", "Shared bulk loading"
-                )
-                for func in userfuncs
-            )
-
-            return original_share(connection, maxclients, functions)
-
-        stack.enter_context(
-            patch.object(
-                cpygrametl2_db,
-                "shareconnectionwrapper",
-                share_connection,
-            )
-        )
-
-        # Workers inherit the instrumentation when create_etl forks.
-        etl = create_etl()
-
-        connection, _, _, _, pagedim, datedim, testdim, facttbl = etl
-
-        # Submission and execution share the same logical operation.
-        main_operations = [
-            (pagedim, "scdensure", "Page dimension"),
-            (datedim, "ensure", "Date dimension"),
-            (testdim, "lookup", "Test dimension"),
-            (facttbl, "insert", "Fact insertion"),
-            (connection, "commit", "Transaction commit"),
-        ]
-
-        for obj, method, name in main_operations:
-            patch_method(
-                stack, profiler, obj, method, "L", name
-            )
-
-        get_int = profile_function(
-            pygrametl.getint, profiler, "T", "Size conversion"
-        )
-
-        print("Executing multiprocessing ETL...", flush=True)
-
-        profiler.begin(directory)
-        profiler.start_ns = perf_counter_ns()
-        try:
-            run_etl(*etl, get_int=get_int)
-        finally:
-            profiler.wall_time_ns = perf_counter_ns() - profiler.start_ns
-            profiler.finish()
-
-        # Collect worker measurements after the wall-clock timer stops.
-        for worker in workers:
-            worker.join(timeout=10)
-
-            if worker.is_alive():
-                raise RuntimeError(
-                    f"Worker did not terminate: {worker.name}"
-                )
-
-            if worker.exitcode != 0:
-                raise RuntimeError(
-                    f"Worker failed: {worker.name}"
-                )
-
-            path = directory / f"{worker.pid}.json"
-
-            if not path.exists():
-                raise RuntimeError(
-                    f"Missing measurements: {worker.name}"
-                )
-
-            if not path.with_suffix(".bin").exists():
-                raise RuntimeError(f"Missing trace: {worker.name}")
-
-    return profiler
-
-
-def print_timing(name, cpu, wall, total_cpu, total_wall):
-    cpu_share = cpu / total_cpu * 100 if total_cpu else 0
-
-    print(
-        f"{name:<36}"
-        f" {wall:>12.2f}"
-        f" {cpu:>12.2f}"
-        f" {cpu_share:>11.2f}%"
+    failed = process.returncode != 0
+    return SampleRun(
+        wall_seconds=wall_seconds,
+        cpu_seconds=cpu_seconds,
+        peak_pss_mb=peak_pss / (1024 * 1024) if peak_pss else None,
+        returncode=process.returncode,
+        error=output[-2000:] if failed and output else None,
+        samples=merged,
+        cpu_samples=merged_cpu,
+        process_samples=process_samples,
+        sampler_errors=collector_errors,
     )
 
 
-def print_operation(
-    inclusive, operations, phase, path, total_cpu, total_wall, depth=1
-):
-    """Print an inclusive operation and its exclusive breakdown."""
+def _frame_names(call_tree) -> list[tuple[str, int, str]]:
+    return [
+        (os.path.basename(filename), lineno, funcname)
+        for filename, lineno, funcname in call_tree
+    ]
 
-    cpu, wall = inclusive[(phase, path)]
-    indent = "  " * depth
 
-    print_timing(
-        f"{indent}{path[-1]}",
-        cpu,
-        wall,
-        total_cpu,
-        total_wall,
-    )
 
-    children = {
-        op_path[:len(path) + 1]
-        for op_phase, op_path in inclusive
-        if op_phase == phase
-        and len(op_path) > len(path)
-        and op_path[:len(path)] == path
-    }
+def classify(call_tree) -> Classification:
+    """Map one sampled call stack to an ETL phase and operation."""
 
-    if not children:
-        return
+    frames = _frame_names(call_tree)
+    all_funcs = [funcname for _, _, funcname in frames]
+    joined_funcs = ";".join(all_funcs)
 
-    # Display the parent's own exclusive execution time.
-    own_cpu, own_wall = operations.get(
-        (phase, path), (0.0, 0.0)
-    )
-
-    own_names = {
-        "Page dimension": "Dimension processing",
-        "Date dimension": "Dimension processing",
-        "Test dimension": "Dimension processing",
-        "Fact insertion": "Fact processing",
-        "Transaction commit": "Commit processing",
-    }
-
-    own_name = own_names.get(path[-1], "Other processing")
-
-    print_timing(
-        f"{indent}  {own_name}",
-        own_cpu,
-        own_wall,
-        total_cpu,
-        total_wall,
-    )
-
-    for child in sorted(
-        children,
-        key=lambda child: inclusive[(phase, child)][1],
-        reverse=True,
+    # Internal helper processes (sequence generator, terminator) are not ETL
+    # phases and would otherwise add their idle wall time to the breakdown.
+    if any(
+        "valuegenerator" in funcname or "terminatorfunction" in funcname
+        for funcname in all_funcs
     ):
-        print_operation(
-            inclusive,
-            operations,
-            phase,
-            child,
-            total_cpu,
-            total_wall,
-            depth + 1,
+        return Classification("H", "Helper process")
+
+    in_run_etl = any(
+        filename in ("cpygrametl1_db.py", "cpygrametl2_db.py")
+        and funcname == "run_etl"
+        for filename, _, funcname in frames
+    )
+    worker_markers = (
+        "__worker",
+        "__decoupledworker",
+        "SharedConnectionWrapperServer.worker",
+        "_splitprocess",
+    )
+    in_worker = any(
+        marker in funcname
+        for funcname in all_funcs
+        for marker in worker_markers
+    )
+    if not (in_run_etl or in_worker):
+        return Classification("O", "Non-ETL / setup")
+
+    has_psycopg = any(
+        any(
+            marker in filename.lower()
+            for marker in ("psycopg", "connectionwrapper", "cursor")
         )
-
-
-def print_results(profiler, implementation, pages, directory):
-    (
-        phases,
-        inclusive,
-        operations,
-        (total_cpu, covered_wall),
-        accumulated_wall,
-        phase_wall,
-    ) = profiler.results(directory)
-
-    total_wall = actual_wall = profiler.wall_time_ns / 1e9
-    total_wait = accumulated_wall - total_cpu
-
-    print(f"\n{SEPARATOR}")
-    print("ETL PERFORMANCE PROFILE".center(WIDTH))
-    print(SEPARATOR)
-
-    print(f"\nImplementation : {implementation}")
-    print(f"Workload       : {pages:,} pages")
-    print(f"Processed rows : {profiler.rows_processed:,}")
-    print(f"Wall-clock time: {actual_wall:.2f} s")
-    print(f"Profiled CPU   : {total_cpu:.2f} s")
-    print(f"Accumulated wall: {accumulated_wall:.2f} s")
-    print(f"Total wait      : {total_wait:.2f} s")
-
-    header = (
-        f" {'Wall (s)':>12}"
-        f" {'CPU (s)':>12}"
-        f" {'CPU %':>12}"
+        for filename, _, _ in frames
+    )
+    has_shared_client = any(
+        "SharedConnectionWrapperClient" in funcname
+        for funcname in all_funcs
+    )
+    has_shared_server = any(
+        "SharedConnectionWrapperServer" in funcname
+        for funcname in all_funcs
     )
 
-    phase_header = header + f" {'Wait (s)':>12}"
-    phase_divider = "-" * (36 + 4 * 13)
+    def is_queue_wait() -> bool:
+        return any(
+            marker in joined_funcs
+            for marker in (
+                "JoinableQueue",
+                "Queue.put",
+                "Queue.get",
+                "Condition.wait",
+            )
+        )
 
-    print(f"\n{'Phase':<36}{phase_header}")
-    print(phase_divider)
+    # Loading paths: SCD and other dimensions/facts.
+    has_scd = any(
+        "scdensure" in funcname
+        or "SlowlyChangingDimension" in funcname
+        for funcname in all_funcs
+    )
+    if has_scd:
+        if has_psycopg or has_shared_client:
+            return Classification("L", "SCD SQL/shared execution")
+        return Classification("L", "SCD processing")
 
-    for phase, name in PHASES.items():
-        cpu, wall = phases[phase]
-        wait = phase_wall[phase] - cpu
-        cpu_share = cpu / total_cpu * 100 if total_cpu else 0
+    # Waiting in decoupled/queue coordination is loading coordination.
+    has_decoupled = any("Decoupled" in funcname for funcname in all_funcs)
+    has_process_source = any(
+        "ProcessSource" in funcname for funcname in all_funcs
+    )
+    if has_decoupled and (
+        "__decoupledworker" in joined_funcs
+        or is_queue_wait()
+        or any("shutdown" in funcname.lower() for funcname in all_funcs)
+    ):
+        return Classification("L", "Load worker coordination")
+
+    load_methods = ("ensure", "lookup", "insert", "endload", "_bulkload")
+    has_table_load = any(
+        filename == "tables.py"
+        and any(method in funcname for method in load_methods)
+        for filename, _, funcname in frames
+    )
+    if has_table_load or any(
+        "pgcopybulkloader" in funcname for funcname in all_funcs
+    ):
+        if any(
+            marker in joined_funcs
+            for marker in ("Fact", "Bulk", "pgcopybulkloader", "copy")
+        ):
+            return Classification("L", "Fact/bulk loading")
+        return Classification("L", "Dimension loading")
+
+    # Extraction from the source database.
+    has_source = any(
+        filename == "datasources.py"
+        and any(
+            fragment in funcname
+            for fragment in ("SQLSource", "DictReader")
+        )
+        for filename, _, funcname in frames
+    )
+    if has_source:
+        return Classification("E", "Source retrieval")
+
+    # Transformation and source merging.
+    has_transform = any(
+        (
+            filename == "datasources.py"
+            and any(
+                fragment in funcname
+                for fragment in (
+                    "MergeJoiningSource",
+                    "TransformingSource",
+                    "MappingSource",
+                )
+            )
+        )
+        or (
+            filename == "helpers.py"
+            and any(
+                fragment in funcname
+                for fragment in (
+                    "extractdomaininfo",
+                    "extractserverinfo",
+                    "convertsize",
+                    "datehandling",
+                )
+            )
+        )
+        for filename, _, funcname in frames
+    ) or any(
+        fragment in funcname for fragment in ("getint", "get_int")
+        for _, _, funcname in frames
+    )
+    if has_transform:
+        return Classification("T", "Row transformation")
+
+    # Shared connection server/client and worker coordination.
+    if has_shared_server or has_shared_client:
+        if is_queue_wait() and not has_psycopg:
+            return Classification("L", "Load worker coordination")
+        return Classification("L", "Shared SQL execution")
+
+    if has_process_source or (
+        any(filename == "datasources.py" for filename, _, _ in frames)
+        and is_queue_wait()
+    ):
+        return Classification("T", "Source worker coordination")
+
+    if has_decoupled:
+        return Classification("L", "Load worker coordination")
+
+    # Run-loop overhead: the frame is in run_etl, but no library operation
+    # is active.  Use the caller line to distinguish source/transform work
+    # from loading work.
+    if in_run_etl:
+        filename, line = next(
+            (filename, lineno)
+            for filename, lineno, funcname in frames
+            if filename in ("cpygrametl1_db.py", "cpygrametl2_db.py")
+            and funcname == "run_etl"
+        )
+        if filename == "cpygrametl1_db.py":
+            if line <= 225:
+                return Classification("T", "ETL row processing")
+            return Classification("L", "ETL row processing")
+        if filename == "cpygrametl2_db.py":
+            if line <= 234:
+                return Classification("T", "ETL row processing")
+            return Classification("L", "ETL row processing")
+
+    if has_psycopg:
+        return Classification("L", "SQL/connection processing")
+
+    return Classification("O", "Other ETL")
+
+def summarize(
+    samples: Counter,
+) -> tuple[Counter, Counter]:
+    totals: Counter = Counter()
+    operations: Counter = Counter()
+    for call_tree, count in samples.items():
+        result = classify(call_tree)
+        if result.phase == "H":
+            continue
+        totals[result.phase] += count
+        operations[(result.phase, result.operation)] += count
+    return totals, operations
+
+
+def print_summary(
+    pages: int,
+    mode_name: str,
+    clean_runs: list[Measurement],
+    sampled_runs: list[SampleRun],
+    *,
+    interval_us: int,
+    top: int = 0,
+) -> None:
+    def mean(values: Iterable[float]) -> float:
+        values = list(values)
+        return sum(values) / len(values) if values else 0.0
+
+    clean_wall = mean(r.wall_seconds for r in clean_runs)
+    clean_cpu = mean(r.cpu_seconds for r in clean_runs)
+    clean_pss = mean(
+        r.peak_pss_mb for r in clean_runs if r.peak_pss_mb is not None
+    )
+
+    sampled_wall = mean(r.wall_seconds for r in sampled_runs)
+    sampled_cpu = mean(r.cpu_seconds for r in sampled_runs)
+    sampled_pss = mean(
+        r.peak_pss_mb for r in sampled_runs if r.peak_pss_mb is not None
+    )
+
+    clean_util = clean_cpu / clean_wall * 100 if clean_wall else 0.0
+    sampled_util = sampled_cpu / sampled_wall * 100 if sampled_wall else 0.0
+    wall_overhead = (
+        (sampled_wall / clean_wall - 1) * 100 if clean_wall else 0.0
+    )
+    cpu_overhead = (sampled_cpu / clean_cpu - 1) * 100 if clean_cpu else 0.0
+
+    print(f"\n{'=' * 78}")
+    repeat_note = (
+        f" (mean of {len(clean_runs)} repeats)"
+        if len(clean_runs) > 1
+        else ""
+    )
+    print(f"{pages} pages — {mode_name}{repeat_note}")
+    print("=" * 78)
+    print(
+        f"{'Run':<12}{'Wall (s)':>11}{'CPU (s)':>11}"
+        f"{'CPU util':>11}{'Peak PSS':>13}"
+    )
+    print("-" * 78)
+    print(
+        f"{'clean':<12}{clean_wall:>11.2f}{clean_cpu:>11.2f}"
+        f"{clean_util:>10.1f}%{clean_pss:>10.1f} MB"
+    )
+    print(
+        f"{'sampled':<12}{sampled_wall:>11.2f}{sampled_cpu:>11.2f}"
+        f"{sampled_util:>10.1f}%{sampled_pss:>10.1f} MB"
+    )
+    print(
+        f"{'overhead':<12}{wall_overhead:>+10.1f}%{cpu_overhead:>+10.1f}%"
+        f"{sampled_util - clean_util:>+9.1f} pp"
+    )
+
+    wall_counts: Counter = Counter()
+    cpu_counts: Counter = Counter()
+    for run in sampled_runs:
+        wall_counts.update(run.samples)
+        cpu_counts.update(run.cpu_samples)
+
+    wall_phases, wall_ops = summarize(wall_counts)
+    cpu_phases, cpu_ops = summarize(cpu_counts)
+    wall_total = sum(wall_phases.values())
+    cpu_total = sum(cpu_phases.values())
+
+    multiprocessing = mode_name.startswith("cpygrametl2_db")
+    if multiprocessing:
+        accumulated_wall = (
+            (wall_total / len(sampled_runs)) * interval_us / 1_000_000
+            if sampled_runs
+            else 0.0
+        )
+    else:
+        accumulated_wall = sampled_wall
+    total_cpu_wall = (
+        sampled_cpu / accumulated_wall * 100
+        if accumulated_wall
+        else 0.0
+    )
+    total_cpu_wall = max(0.0, min(100.0, total_cpu_wall))
+    actual_total_wait = 100.0 - total_cpu_wall
+
+    raw_waits = {}
+    for phase in ("E", "T", "L", "O"):
+        wall_share = wall_phases[phase] / wall_total * 100 if wall_total else 0.0
+        raw_cpu_wall = (
+            cpu_phases[phase] / wall_total * 100 if wall_total else 0.0
+        )
+        raw_waits[phase] = max(0.0, wall_share - raw_cpu_wall)
+    raw_wait_total = sum(raw_waits.values())
+
+    def scaled_wait(raw_wait: float) -> float:
+        if raw_wait_total <= 0:
+            return 0.0
+        return raw_wait * actual_total_wait / raw_wait_total
+
+    print(f"\nPhase breakdown ({interval_us} µs sample interval)")
+    print(
+        f"{'Phase':<22}{'Wall%':>8}{'CPU time%':>11}"
+        f"{'Wait%':>8}{'CPU share':>11}"
+    )
+    print("-" * 60)
+    for phase in ("E", "T", "L", "O"):
+        wall_share = wall_phases[phase] / wall_total * 100 if wall_total else 0.0
+        wait_share = scaled_wait(raw_waits[phase])
+        cpu_wall = wall_share - wait_share
+        cpu_share = (
+            cpu_wall / total_cpu_wall * 100 if total_cpu_wall else 0.0
+        )
+        print(
+            f"{PHASES[phase]:<22}{wall_share:>7.2f}%{cpu_wall:>10.2f}%"
+            f"{wait_share:>7.2f}%{cpu_share:>10.2f}%"
+        )
+    print("-" * 60)
+    print(
+        f"{'Total':<22}{100.0:>7.2f}%{total_cpu_wall:>10.2f}%"
+        f"{actual_total_wait:>7.2f}%{100.0:>10.2f}%"
+    )
+    print(
+        "Wait is estimated from sampled thread state and calibrated to "
+        "the measured process-tree CPU total."
+    )
+    print(
+        f"Wall samples: {wall_total:,} (ETL only), CPU samples: {cpu_total:,}; "
+        f"sampled CPU/wall: {total_cpu_wall:.1f}% of accumulated wall"
+    )
+    if sampled_runs:
+        max_processes = max(len(run.process_samples) for run in sampled_runs)
+        sampler_errors = [
+            error
+            for run in sampled_runs
+            for error in run.sampler_errors
+        ]
+        helper_note = (
+            " (includes helper processes, excluded above)"
+            if multiprocessing
+            else ""
+        )
+        print(
+            f"Sampled processes per run: {max_processes}"
+            f"{helper_note}"
+        )
+        if sampler_errors:
+            print("Sampler errors: " + "; ".join(sampler_errors[:3]))
+    if multiprocessing:
+        print(
+            "Note: multiprocessing shares use accumulated sampled process "
+            "time; the summary CPU util is process-tree CPU over elapsed wall."
+        )
+
+    if top:
+        print("\nTop operations (by accumulated wall time)")
+        print(
+            f"{'Phase':<7}{'Operation':<32}{'Wall%':>8}"
+            f"{'CPU time%':>11}{'Wait%':>8}{'CPU share':>11}"
+        )
+        print("-" * 78)
+        for (phase, operation), count in wall_ops.most_common(top):
+            wall_share = count / wall_total * 100 if wall_total else 0.0
+            raw_cpu_wall = (
+                cpu_ops[(phase, operation)] / wall_total * 100
+                if wall_total
+                else 0.0
+            )
+            wait_share = scaled_wait(max(0.0, wall_share - raw_cpu_wall))
+            cpu_wall = wall_share - wait_share
+            cpu_share = (
+                cpu_wall / total_cpu_wall * 100 if total_cpu_wall else 0.0
+            )
+            print(
+                f"{phase:<7}{operation:<32}{wall_share:>7.2f}%"
+                f"{cpu_wall:>10.2f}%{wait_share:>7.2f}%"
+                f"{cpu_share:>10.2f}%"
+            )
+
+def run_benchmark(
+    mode: Mode,
+    pages: int,
+    *,
+    repeats: int,
+    interval_us: int,
+    top: int,
+    tuned: Path,
+) -> dict:
+    profile = load_profile(tuned)
+    base = apply_profile(mode, profile, str(tuned))
+    environment = build_environment(os.environ, base.env)
+
+    clean_runs: list[Measurement] = []
+    sampled_runs: list[SampleRun] = []
+
+    for repeat in range(repeats):
+        print(
+            f"  [{mode.label}] repeat {repeat + 1}/{repeats}: clean...",
+            flush=True,
+        )
+        reset_warehouse()
+        clean = run_child(base.command, environment)
+        if clean.returncode != 0:
+            raise RuntimeError(
+                f"Clean run failed ({clean.returncode}): {clean.error}"
+            )
+        clean_runs.append(clean)
 
         print(
-            f"{f'{phase} - {name}':<36}"
-            f" {wall:>12.2f}"
-            f" {cpu:>12.2f}"
-            f" {cpu_share:>11.2f}%"
-            f" {wait:>12.2f}"
+            f"  [{mode.label}] repeat {repeat + 1}/{repeats}: sampled...",
+            flush=True,
         )
+        reset_warehouse()
+        run = sample_tree(
+            base.command,
+            environment,
+            interval_us=interval_us,
+            blocking=True,
+        )
+        if run.returncode != 0:
+            raise RuntimeError(
+                f"Sampled run failed ({run.returncode}): {run.error}"
+            )
+        sampled_runs.append(run)
 
-    print(phase_divider)
-
-    print(
-        f"{'Total':<36}"
-        f" {total_wall:>12.2f}"
-        f" {total_cpu:>12.2f}"
-        f" {100.0 if total_cpu else 0.0:>11.2f}%"
-        f" {total_wait:>12.2f}"
+    print_summary(
+        pages,
+        mode.label,
+        clean_runs,
+        sampled_runs,
+        interval_us=interval_us,
+        top=top,
     )
 
-    print("\nOperation breakdown")
-    print(SEPARATOR)
-    print(f"{'Operation':<36}{header}")
-    print(DIVIDER)
+    return {
+        "pages": pages,
+        "mode": mode.label,
+        "implementation": mode.implementation,
+        "runtime": mode.runtime,
+        "clean": [asdict(r) for r in clean_runs],
+        "sampled": [
+            {
+                key: value
+                for key, value in asdict(run).items()
+                if key not in ("samples", "cpu_samples")
+            }
+            for run in sampled_runs
+        ],
+    }
 
-    for phase, name in PHASES.items():
-        print(f"\n{phase} - {name.upper()}")
-
-        roots = {
-            path[:1]
-            for op_phase, path in inclusive
-            if op_phase == phase
-        }
-
-        for path in sorted(
-            roots,
-            key=lambda path: inclusive[(phase, path)][1],
-            reverse=True,
-        ):
-            print_operation(
-                inclusive,
-                operations,
-                phase,
-                path,
-                total_cpu,
-                total_wall,
-            )
-
-        print(DIVIDER)
-
-    print("\nParent operations include their indented suboperations.")
-    print("Wall durations overlap across processes and are not additive.")
-    print("CPU % is relative to total profiled CPU time.")
-    print("Wait is accumulated non-CPU time, including idle worker coordination.")
-
-    print()
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Profile ETL execution.")
-
-    parser.add_argument("--pages", type=int, default=1)
-
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--pages",
+        type=int,
+        nargs="+",
+        default=[10, 25],
+        help="Workload page counts (default: 10 25).",
+    )
     parser.add_argument(
         "--mode",
-        choices=("sequential", "multiprocessing"),
-        default="sequential",
+        choices=("all", "sequential", "multiprocessing"),
+        default="all",
+        help="ETL implementation to profile (default: all).",
     )
-
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Repetitions per workload (default: 1).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=2000,
+        help="Sampling interval in microseconds (default: 2000).",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=12,
+        help="Number of operations to show in the operation table (default: 12).",
+    )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Optional path for one machine-readable JSON report.",
+    )
+    parser.add_argument(
+        "--tuned",
+        type=Path,
+        default=TUNED_FILE,
+        help=f"Tuned parameter profile (default: {TUNED_FILE}).",
+    )
     args = parser.parse_args()
 
-    if args.pages < 1:
-        parser.error("--pages must be positive")
+    if any(pages < 1 for pages in args.pages):
+        parser.error("pages must be positive integers")
+    if args.repeats < 1:
+        parser.error("repeats must be at least one")
+    if args.interval < 1:
+        parser.error("interval must be a positive number of microseconds")
 
-    print(
-        f"Generating source data ({args.pages:,} pages)...",
-        flush=True,
+    modes = (
+        list(TARGETS)
+        if args.mode == "all"
+        else [args.mode]
     )
-
-    generate(args.pages)
-
-    print("Resetting warehouse...", flush=True)
-    reset_warehouse()
-
-    with TemporaryDirectory() as temporary:
-        directory = Path(temporary)
-        if args.mode == "sequential":
-            profiler = profile_sequential(
-                cpygrametl1_db.create_etl,
-                cpygrametl1_db.run_etl,
-                directory,
+    reports = []
+    for pages in args.pages:
+        print(f"Generating source data for {pages} pages...", flush=True)
+        with redirect_stdout(io.StringIO()):
+            generate(pages)
+        for mode_name in modes:
+            implementation, runtime = TARGETS[mode_name]
+            mode = find_mode(implementation, runtime)
+            reports.append(
+                run_benchmark(
+                    mode,
+                    pages,
+                    repeats=args.repeats,
+                    interval_us=args.interval,
+                    top=args.top,
+                    tuned=args.tuned,
+                )
             )
 
-            implementation = "cpygrametl1_db (Sequential)"
-
-        else:
-            profiler = profile_multiprocessing(
-                cpygrametl2_db.create_etl,
-                cpygrametl2_db.run_etl,
-                directory,
-            )
-
-            implementation = "cpygrametl2_db (Multiprocessing)"
-
-        print_results(profiler, implementation, args.pages, directory)
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(
+            json.dumps(reports, indent=2, sort_keys=True) + "\n"
+        )
+        print(f"\nWrote JSON report: {args.json.resolve()}")
 
 
 if __name__ == "__main__":

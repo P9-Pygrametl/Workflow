@@ -61,6 +61,20 @@ uv pip install --python .venv-t/bin/python -r requirements.txt
 Benchmarks load `data/tuned.json` when it exists. Use `--defaults` to ignore
 the tuned profile, or `--tuned path.json` to select another one.
 
+### Profiling
+
+Compare clean benchmark runs with low-overhead sampling profiles on the same
+machine, configuration, and workload:
+
+```bash
+.venv/bin/python -m shared.profiler --pages 10 25 --repeats 2
+.venv/bin/python -m shared.profiler --pages 25 --mode sequential --tuned path/to/tuned.json
+```
+
+The profiler prints a clean-vs-sampled runtime/CPU summary and a phase/operation
+breakdown. It keeps samples in memory and only writes files when `--json PATH`
+is given.
+
 ### Tuning the implementations
 
 `run_all.tune` uses coordinate descent: for each mode it evaluates every
