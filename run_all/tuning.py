@@ -50,6 +50,8 @@ MODE_KNOBS = {
     "cpygrametl1_async_csv": ("bulksize", "fetchsize"),
     "cpygrametl2_async_db": ("batchsize", "queuesize", "bulksize", "fetchsize"),
     "cpygrametl2_async_csv": ("batchsize", "queuesize", "bulksize", "fetchsize"),
+    "seq_bulk": ("bulksize", "fetchsize"),
+    "parallel_bulk": ("batchsize", "queuesize", "bulksize", "fetchsize"),
     "pipeline sequential": ("bulksize", "fetchsize"),
     "pipeline multiprocessing": (
         "batchsize",

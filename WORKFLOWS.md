@@ -96,6 +96,8 @@ Setup and commands are in [Adding Jython support](README.md#adding-jython-suppor
   validates the warehouse, and stores the result.
 - [`run_all/config.py`](run_all/config.py) defines the `MODES` list, paths,
   database settings, and interpreters.
+- [`run_all/affinity.py`](run_all/affinity.py) pins the runner process tree to
+  the P-cores and verifies that PostgreSQL runs on the E-cores.
 - [`run_all/measure.py`](run_all/measure.py) measures wall time, CPU time, peak
   PSS/RSS, return code, and versions.
 - [`run_all/validation.py`](run_all/validation.py) checks row counts, orphaned

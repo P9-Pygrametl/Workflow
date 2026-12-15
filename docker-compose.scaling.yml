@@ -1,0 +1,6 @@
+services:
+  source-db:
+    cpuset: "${E_CORES:-8-19}"
+
+  dw-db:
+    cpuset: "${E_CORES:-8-19}"

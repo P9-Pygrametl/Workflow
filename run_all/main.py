@@ -7,6 +7,10 @@ RSS on macOS), and warehouse row counts are recorded in one SQLite table.
 Each run is checked for orphaned facts and, by default, its warehouse fingerprint
 is compared with the sequential cpygrametl1_db run.
 
+Pinning is on by default: the runner and all of its subprocesses are
+confined to the P-cores, and PostgreSQL is expected on the E-cores (see
+docker-compose.scaling.yml). Use --no-pin on machines without those cores.
+
 Example:
     .venv/bin/python -m run_all.main --page-sizes 1 --repeats 1
     .venv/bin/python -m run_all.main --latencies 0,0 50,25
@@ -26,6 +30,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from datagenerator.datagenerator import write_csv_files
 from datagenerator.datagenerator_db import generate
+from run_all.affinity import (
+    DEFAULT_E_CORES,
+    DEFAULT_P_CORES,
+    E_CORE_ENV,
+    P_CORE_ENV,
+    configure as configure_affinity,
+    format_cpu_list,
+    parse_cpu_list,
+)
 from run_all.config import (
     DW_CONFIG,
     MODES,
@@ -122,6 +135,28 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Ignore the tuned profile and use implementation defaults.",
     )
+    parser.add_argument(
+        "--p-cores",
+        default=os.getenv(P_CORE_ENV, DEFAULT_P_CORES),
+        help=(
+            "CPU IDs of the physical P-cores that run the workflow and all "
+            f"of its subprocesses (default: {DEFAULT_P_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--e-cores",
+        default=os.getenv(E_CORE_ENV, DEFAULT_E_CORES),
+        help=(
+            "CPU IDs of the E-cores that should run PostgreSQL. The "
+            "containers are pinned by docker-compose.scaling.yml, so this "
+            f"is only verified (default: {DEFAULT_E_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="Run without pinning the workflow to the P-cores.",
+    )
     args = parser.parse_args()
 
     invalid = [size for size in args.page_sizes if size < 1]
@@ -129,6 +164,31 @@ def parse_args() -> argparse.Namespace:
         parser.error(f"page sizes must be positive integers, got {invalid!r}")
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
+
+    try:
+        args.p_core_list = parse_cpu_list(args.p_cores)
+        args.e_core_list = parse_cpu_list(args.e_cores)
+    except ValueError as error:
+        parser.error(str(error))
+
+    if not args.no_pin:
+        overlap = sorted(set(args.p_core_list) & set(args.e_core_list))
+        if overlap:
+            parser.error(
+                f"P-cores and E-cores overlap: {format_cpu_list(overlap)}"
+            )
+
+        available = os.cpu_count() or 0
+        missing = [
+            cpu
+            for cpu in args.p_core_list + args.e_core_list
+            if cpu >= available
+        ]
+        if missing:
+            parser.error(
+                f"CPUs {format_cpu_list(missing)} do not exist; this "
+                f"machine reports {available} CPUs"
+            )
 
     args.latency_requested = args.latencies is not None
     if args.latencies is None:
@@ -348,6 +408,11 @@ def run_page_size(
 def main() -> int:
     args = parse_args()
     deep_validate = not args.no_deep_validate
+
+    if args.no_pin:
+        print("Pinning: disabled (--no-pin)")
+    elif not configure_affinity(args.p_core_list, args.e_core_list):
+        return 1
 
     if args.defaults:
         profile = {}
