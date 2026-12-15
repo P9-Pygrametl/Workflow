@@ -36,8 +36,11 @@ services:
     ports:
       - "127.0.0.1:8474:8474"
       - "127.0.0.1:15432:15432"
+      - "127.0.0.1:15433:15433"
     depends_on:
       source-db:
+        condition: service_healthy
+      dw-db:
         condition: service_healthy
 
   sqlite-ui:

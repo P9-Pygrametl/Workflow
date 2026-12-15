@@ -18,6 +18,7 @@
 
 import argparse
 import importlib
+import os
 import random
 
 try:
@@ -125,6 +126,41 @@ def writeline(outfile, fields):
 import sys
 
 
+def write_csv_files(directory=".", page_count=None):
+    """Write DownloadLog.csv and TestResults.csv for the given page size."""
+    global pages
+
+    if page_count is not None:
+        if page_count < 1:
+            raise ValueError(
+                f"--pages must be a positive integer, got {page_count}"
+            )
+
+        pages = page_count
+
+    downloadpath = os.path.join(directory, "DownloadLog.csv")
+    testpath = os.path.join(directory, "TestResults.csv")
+
+    with open(downloadpath, "w+", 16384) as downloadlog, open(
+        testpath, "w", 16384
+    ) as testresults:
+        writeline(
+            downloadlog,
+            [
+                "localfile",
+                "url",
+                "serverversion",
+                "size",
+                "downloaddate",
+                "lastmoddate",
+            ],
+        )
+        writeline(testresults, ["localfile", "test", "errors"])
+        generatedownloadlog(downloadlog)
+        downloadlog.seek(0)
+        generatetestresults(downloadlog, testresults)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
@@ -143,26 +179,7 @@ def main():
 
     args = parser.parse_args()
 
-    global pages
-
-    if args.pages is not None:
-        if args.pages < 1:
-            raise ValueError(
-                f"--pages must be a positive integer, got {args.pages}"
-            )
-
-        pages = args.pages
-
-    downloadlog = open('DownloadLog.csv', 'w+', 16384)
-    testresults = open('TestResults.csv', 'w', 16384)
-    writeline(downloadlog, ['localfile', 'url', 'serverversion', 'size',
-                            'downloaddate', 'lastmoddate'])
-    writeline(testresults, ['localfile', 'test', 'errors'])
-    generatedownloadlog(downloadlog)
-    downloadlog.seek(0)
-    generatetestresults(downloadlog, testresults)
-    downloadlog.close()
-    testresults.close()
+    write_csv_files(page_count=args.pages)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,46 @@ uv pip install --python .venv-t/bin/python -e ../pygrametl #/path/to/pygrametl
 uv pip install --python .venv-t/bin/python -r requirements.txt
 ```
 
+### Adding Jython support
+`jython/pygrametl1.py` and `jython/pygrametl2.py` are adaptations of the
+original pygrametl Jython workflows, using PostgreSQL sources and writes to a PostgreSQL warehouse over JDBC. 
+`run_all` benchmarks them alongside the CPython modes.
+
+Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
+Python 2.7. On Arch Linux:
+
+```bash
+sudo pacman -S jdk8-openjdk jython
+sudo archlinux-java set java-8-openjdk
+yay -S postgresql-jdbc
+
+/opt/jython/bin/pip-jython install --user "pygrametl==2.6"
+```
+
+The Arch package does not put Jython on `PATH`. Find where Jython and the JDBC
+driver were installed with:
+
+```bash
+# Jython executable
+pacman -Ql jython | grep '/bin/jython$'      # /opt/jython/bin/jython
+
+
+# PostgreSQL JDBC driver
+pacman -Ql postgresql-jdbc | grep '\.jar$'   # /usr/share/java/postgresql-jdbc/postgresql.jar
+```
+
+If your paths differ, override
+them with environment variables (export them or add them to `.env`):
+
+```bash
+JYTHON=/opt/jython/bin/jython
+JYTHON_JDBC_JAR=/usr/share/java/postgresql-jdbc/postgresql.jar
+JYTHON_HEAP=4g   # optional, defaults to 4g
+```
+
+[`run_all/config.py`](run_all/config.py#L36) reads these variables, so no code
+changes are needed. 
+
 ### Running it 
 
 ```bash
@@ -61,7 +101,23 @@ uv pip install --python .venv-t/bin/python -r requirements.txt
 Benchmarks load `data/tuned.json` when it exists. Use `--defaults` to ignore
 the tuned profile, or `--tuned path.json` to select another one.
 
-### Profiling
+#### CPU pinning
+
+On the benchmark server (8 P-cores, 12 E-cores) `run_all.main`, `run_all.tune`,
+and `shared.profiler` pin the whole workflow — data generation, warehouse
+resets, validation, and every ETL subprocess — to the P-cores. Start the
+databases with the scaling overlay so PostgreSQL stays on the E-cores:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.scaling.yml up -d
+```
+
+The defaults are `--p-cores 0-7` and `--e-cores 8-19`; override them per run
+or set `P_CORES`/`E_CORES` in `.env`. When Docker is reachable, the runners
+check the container affinity and warn if the overlay was not used. Use
+`--no-pin` on machines without those cores, where pinning is unsupported.
+
+#### Profiling
 
 Compare clean benchmark runs with low-overhead sampling profiles on the same
 machine, configuration, and workload:
@@ -71,9 +127,31 @@ machine, configuration, and workload:
 .venv/bin/python -m shared.profiler --pages 25 --mode sequential --tuned path/to/tuned.json
 ```
 
-The profiler prints a clean-vs-sampled runtime/CPU summary and a phase/operation
-breakdown. It keeps samples in memory and only writes files when `--json PATH`
-is given.
+Profiling uses the same P/E-core pinning as the benchmark runner and loads
+`data/tuned.json` when it exists. It prints a clean-vs-sampled runtime/CPU
+summary and a phase/operation breakdown. Samples stay in memory, and files are
+only written when `--json PATH` is given.
+
+#### Simulated source and warehouse latency
+
+`--latencies` takes one or more `SOURCE_RTT_MS,WAREHOUSE_RTT_MS` pairs. Every
+mode runs once for every pair, with both connections routed through
+Toxiproxy:
+
+```bash
+.venv/bin/python -m run_all.main \
+  --page-sizes 100 --repeats 3 \
+  --latencies 0,0 50,0 50,25
+```
+
+Values are round-trip times in milliseconds, split evenly between the
+upstream and downstream directions. Data generation, warehouse resets, and
+validation still use direct database connections. An explicit `0,0` pair is
+the zero-latency proxied baseline. When `--latencies` is omitted, the
+implementations connect directly to both databases as before.
+
+Both latency columns are stored in `data/results.db`; `NULL` means a direct
+connection, while `0` means the proxied baseline.
 
 ### Tuning the implementations
 
@@ -114,7 +192,8 @@ database; add `--skip-generate` to reuse the existing source data, or
 |-------|------------------------------------------|
 | 55432 | PostgreSQL source database (direct)      |
 | 15432 | PostgreSQL source through Toxiproxy      |
-| 55433 | PostgreSQL target warehouse              |
+| 55433 | PostgreSQL target warehouse (direct)     |
+| 15433 | PostgreSQL warehouse through Toxiproxy   |
 | 8474  | Toxiproxy API                            |
 | 8080  | sqlite-web UI for benchmark results      |
 
@@ -156,77 +235,3 @@ docker compose down -v     # also delete the source and warehouse volumes
 
 The generated source and warehouse data live in the `source_pgdata` and
 `dw_pgdata` volumes and survive a plain `down`.
-
-# Legacy Jython pipeline
-
-`pygrametl1.py` and `pygrametl2.py` are the original pygrametl examples running
-under Jython. They are kept for comparison against the Docker-based benchmark
-in the [README](../README.md).
-
-Both scripts read from the Docker PostgreSQL source database and write to the
-Docker warehouse. Connections come from `.env`: `SOURCE_HOST`, `SOURCE_PORT`,
-`SOURCE_DATABASE`, `DW_HOST`, `DW_PORT`, `DW_DATABASE`, and `USERNAME`. No
-native PostgreSQL instance is required.
-
-## Requirements
-
-Jython 2.7 requires Java 8, and pygrametl 2.6 is the last release that supports
-Python 2.7. On Arch Linux:
-
-```bash
-sudo pacman -S jdk8-openjdk jython
-sudo archlinux-java set java-8-openjdk
-yay -S postgresql-jdbc
-
-/opt/jython/bin/pip-jython install --user "pygrametl==2.6"
-```
-
-The Arch package does not put Jython on `PATH`, so use
-`/opt/jython/bin/jython` explicitly. The PostgreSQL JDBC driver must be on the
-JVM classpath with `-J-cp`.
-
-## Run
-
-Run these commands from the repository root. Start both databases and load the
-source data:
-
-```bash
-docker compose up -d source-db dw-db
-
-.venv/bin/python -m datagenerator.datagenerator_db --pages 100
-```
-
-Use `--pages 1` for a quick smoke test. With `--pages 100`, the source database
-contains 900,000 download rows and 4,500,000 test result rows.
-
-Run the sequential pipeline:
-
-```bash
-/opt/jython/bin/jython \
-  -J-Xmx4g \
-  -J-cp /usr/share/java/postgresql-jdbc/postgresql.jar \
-  jython/pygrametl1.py
-```
-
-Run the parallel pipeline:
-
-```bash
-/opt/jython/bin/jython \
-  -J-Xmx4g \
-  -J-cp /usr/share/java/postgresql-jdbc/postgresql.jar \
-  jython/pygrametl2.py
-```
-
-## Tuning
-
-`tune.py` compares heap and GC settings using wall and CPU time:
-
-```bash
-.venv/bin/python jython/tune.py --pages 10 --repeats 3
-```
-
-It generates the source data unless `--skip-generate` is given and writes
-results to `data/jython_tuning.csv`.
-
-
-//TODO 

@@ -16,6 +16,8 @@ class RunResult:
     runtime: str
     pages: int
     run: int
+    source_rtt_ms: int | None = None
+    warehouse_rtt_ms: int | None = None
     wall_seconds: float | None = None
     cpu_seconds: float | None = None
     cpu_percent: float | None = None
@@ -48,6 +50,8 @@ SQL_TYPES = {
     "runtime": "TEXT NOT NULL",
     "pages": "INTEGER NOT NULL",
     "run": "INTEGER NOT NULL",
+    "source_rtt_ms": "INTEGER",
+    "warehouse_rtt_ms": "INTEGER",
     "wall_seconds": "REAL",
     "cpu_seconds": "REAL",
     "cpu_percent": "REAL",
