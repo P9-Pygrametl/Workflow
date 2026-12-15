@@ -39,6 +39,17 @@ from profiling.sampling.sample import sample
 from profiling.sampling.stack_collector import CollapsedStackCollector
 
 from datagenerator.datagenerator_db import generate
+from run_all.affinity import (
+    DEFAULT_E_CORES,
+    DEFAULT_P_CORES,
+    E_CORE_ENV,
+    P_CORE_ENV,
+    format_cpu_list,
+    parse_cpu_list,
+)
+from run_all.affinity import (
+    configure as configure_affinity,
+)
 from run_all.config import DW_CONFIG, MODES, SCHEMA_FILE, TUNED_FILE, Mode
 from run_all.main import apply_profile, load_profile
 from run_all.measure import Measurement, run_child, tree_memory_bytes
@@ -668,6 +679,19 @@ def run_benchmark(
     base = apply_profile(mode, profile, str(tuned))
     environment = build_environment(os.environ, base.env)
 
+    params = dict(base.params)
+    if params:
+        print(
+            f"  [{mode.label}] tuned profile: {tuned} params={params}",
+            flush=True,
+        )
+    else:
+        print(
+            f"  [{mode.label}] tuned profile: none at {tuned} "
+            "(using defaults)",
+            flush=True,
+        )
+
     clean_runs: list[Measurement] = []
     sampled_runs: list[SampleRun] = []
 
@@ -715,6 +739,9 @@ def run_benchmark(
         "mode": mode.label,
         "implementation": mode.implementation,
         "runtime": mode.runtime,
+        "tuned": str(tuned),
+        "profile": base.profile,
+        "params": params,
         "clean": [asdict(r) for r in clean_runs],
         "sampled": [
             {
@@ -771,6 +798,28 @@ def main() -> None:
         default=TUNED_FILE,
         help=f"Tuned parameter profile (default: {TUNED_FILE}).",
     )
+    parser.add_argument(
+        "--p-cores",
+        default=os.getenv(P_CORE_ENV, DEFAULT_P_CORES),
+        help=(
+            "CPU IDs of the physical P-cores that run the profiler and all "
+            f"of its subprocesses (default: {DEFAULT_P_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--e-cores",
+        default=os.getenv(E_CORE_ENV, DEFAULT_E_CORES),
+        help=(
+            "CPU IDs of the E-cores that should run PostgreSQL. The "
+            "containers are pinned by docker-compose.scaling.yml, so this "
+            f"is only verified (default: {DEFAULT_E_CORES})."
+        ),
+    )
+    parser.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="Run without pinning the workflow to the P-cores.",
+    )
     args = parser.parse_args()
 
     if any(pages < 1 for pages in args.pages):
@@ -779,6 +828,36 @@ def main() -> None:
         parser.error("repeats must be at least one")
     if args.interval < 1:
         parser.error("interval must be a positive number of microseconds")
+
+    try:
+        args.p_core_list = parse_cpu_list(args.p_cores)
+        args.e_core_list = parse_cpu_list(args.e_cores)
+    except ValueError as error:
+        parser.error(str(error))
+
+    if not args.no_pin:
+        overlap = sorted(set(args.p_core_list) & set(args.e_core_list))
+        if overlap:
+            parser.error(
+                f"P-cores and E-cores overlap: {format_cpu_list(overlap)}"
+            )
+
+        available = os.cpu_count() or 0
+        missing = [
+            cpu
+            for cpu in args.p_core_list + args.e_core_list
+            if cpu >= available
+        ]
+        if missing:
+            parser.error(
+                f"CPUs {format_cpu_list(missing)} do not exist; this "
+                f"machine reports {available} CPUs"
+            )
+
+    if args.no_pin:
+        print("Pinning: disabled (--no-pin)")
+    elif not configure_affinity(args.p_core_list, args.e_core_list):
+        raise SystemExit(1)
 
     modes = (
         list(TARGETS)
