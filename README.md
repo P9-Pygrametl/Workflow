@@ -103,10 +103,10 @@ the tuned profile, or `--tuned path.json` to select another one.
 
 #### CPU pinning
 
-On the benchmark server (8 P-cores, 12 E-cores) both `run_all.main` and
-`run_all.tune` pin the whole workflow — data generation, warehouse resets,
-validation, and every ETL subprocess — to the P-cores. Start the databases
-with the scaling overlay so PostgreSQL stays on the E-cores:
+On the benchmark server (8 P-cores, 12 E-cores) `run_all.main`, `run_all.tune`,
+and `shared.profiler` pin the whole workflow — data generation, warehouse
+resets, validation, and every ETL subprocess — to the P-cores. Start the
+databases with the scaling overlay so PostgreSQL stays on the E-cores:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.scaling.yml up -d
@@ -116,6 +116,21 @@ The defaults are `--p-cores 0-7` and `--e-cores 8-19`; override them per run
 or set `P_CORES`/`E_CORES` in `.env`. When Docker is reachable, the runners
 check the container affinity and warn if the overlay was not used. Use
 `--no-pin` on machines without those cores, where pinning is unsupported.
+
+#### Profiling
+
+Compare clean benchmark runs with low-overhead sampling profiles on the same
+machine, configuration, and workload:
+
+```bash
+.venv/bin/python -m shared.profiler --pages 10 25 --repeats 2
+.venv/bin/python -m shared.profiler --pages 25 --mode sequential --tuned path/to/tuned.json
+```
+
+Profiling uses the same P/E-core pinning as the benchmark runner and loads
+`data/tuned.json` when it exists. It prints a clean-vs-sampled runtime/CPU
+summary and a phase/operation breakdown. Samples stay in memory, and files are
+only written when `--json PATH` is given.
 
 #### Simulated source and warehouse latency
 
